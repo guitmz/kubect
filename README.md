@@ -15,9 +15,25 @@ This project was developed with AI assistance for tests and documentation, with 
 <details>
 <summary>More screenshots</summary>
 
+Live logs for the pod at point, next to its session.
+
+![Log stream](.github/assets/screenshots/logs.png)
+
 Restart triage for a crashing pod, with events, describe output and logs from before and after the restart.
 
 ![Restart triage](.github/assets/screenshots/triage.png)
+
+A read only manifest view with YAML highlighting.
+
+![Manifest view](.github/assets/screenshots/manifest.png)
+
+The xray report shows owners, related services and recent events for a resource.
+
+![Xray report](.github/assets/screenshots/xray.png)
+
+Node capacity compares requests, limits and live usage per node.
+
+![Node capacity](.github/assets/screenshots/nodes.png)
 
 The home report gives a quick pulse of the current namespace.
 
@@ -278,7 +294,3 @@ If Kubect is useful to you, you can support its development on
 <a href="https://buymeacoffee.com/guitmz"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee"></a>
 
 <img src=".github/assets/bmc_qr.png" alt="Buy Me a Coffee QR code" width="160">
-
-## License
-
-Kubect is distributed under the [MIT License](LICENSE).
