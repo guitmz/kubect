@@ -1195,6 +1195,8 @@ of depending on whichever buffer happens to be current."
       (insert (apply #'kubect--kubectl-output
                      (append (kubect--kubectl-base-args context namespace)
                              (list "get" kind name "-o" "yaml"))))
+      ;; Mode hooks are delayed, so font lock is off and must be run here.
+      (font-lock-ensure)
       (goto-char (point-min)))
     (setq-local header-line-format
                 (format "Kubect manifest | %s | g refresh"
@@ -1222,9 +1224,7 @@ inspection buffers stay lightweight."
   (use-local-map
    (make-composed-keymap kubect-view-mode-map (current-local-map)))
   (read-only-mode 1)
-  (setq-local truncate-lines nil)
-  (when (fboundp 'font-lock-ensure)
-    (font-lock-ensure)))
+  (setq-local truncate-lines nil))
 
 (define-derived-mode kubect-file-browser-mode special-mode "Kubect-Files"
   "Mode for browsing files inside a pod."
@@ -3559,7 +3559,7 @@ Names ending with `/` create directories."
 (define-minor-mode kubect-ops-mode
   "Minor mode for Kubernetes operations."
   :lighter (:eval (kubect--mode-line))
-  :keymap kubect-prefix-map)
+  :keymap `((,(kbd "C-c k") . ,kubect-prefix-map)))
 
 (define-globalized-minor-mode kubect-ops-global-mode
   kubect-ops-mode

@@ -228,16 +228,18 @@ With a prefix ARG, prefer all namespaces."
                           "all namespaces"
                         summary-namespace))
          (hot-pods
-          (if-let* ((samples (plist-get pod-summary :samples)))
+          (if-let* ((samples (plist-get pod-summary :samples))
+                    (names (mapcar (lambda (sample)
+                                     (format "%s/%s" (plist-get sample :namespace)
+                                             (plist-get sample :name)))
+                                   samples))
+                    (width (apply #'max (mapcar #'length names))))
               (kubect--report-block
-               (mapcar (lambda (sample)
-                         (format "%-28s %-20s restarts=%s"
-                                 (format "%s/%s"
-                                         (plist-get sample :namespace)
-                                         (plist-get sample :name))
-                                 (plist-get sample :status)
-                                 (plist-get sample :restarts)))
-                       samples))
+               (cl-mapcar (lambda (name sample)
+                            (format "%s %-20s restarts=%s" (string-pad name width)
+                                    (plist-get sample :status)
+                                    (plist-get sample :restarts)))
+                          names samples))
             (kubect--report-block '("none"))))
          (warnings
           (if-let* ((recent (plist-get event-summary :recent)))

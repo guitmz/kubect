@@ -165,6 +165,21 @@
       (should (equal (plist-get kubect--remote-file-target :path) "/tmp/a.txt"))
       (kill-buffer))))
 
+(ert-deftest kubect-ops-mode-keeps-plain-keys-for-typing ()
+  (with-temp-buffer
+    (text-mode)
+    (kubect-ops-mode 1)
+    (should (eq (key-binding "b") #'self-insert-command))
+    (should (eq (key-binding (kbd "C-c k b")) #'kubect))))
+
+(ert-deftest kubect-view-refresh-highlights-inserted-manifest ()
+  (with-temp-buffer
+    (setq-local font-lock-defaults '((("^kind" . font-lock-keyword-face))))
+    (setq-local kubect--view-target '(:kind "pod" :name "x" :context "ctx" :namespace "ns"))
+    (cl-letf (((symbol-function 'kubect--kubectl-output) (lambda (&rest _) "kind: Pod")))
+      (kubect-view-refresh))
+    (should (eq (get-text-property 1 'face) 'font-lock-keyword-face))))
+
 (ert-deftest kubect-network-explorer-prompt-uses-session-scope ()
   "The resource picker must receive context before namespace."
   (with-temp-buffer

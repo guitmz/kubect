@@ -8,7 +8,22 @@ report, log, stream, and compilation buffers show the underlying invocation.
 Kubect does not bundle credentials, contact a service, or depend on a specific
 cluster, namespace, project directory, or external Emacs package.
 
-This project was developed with AI assistance for tests, and documentation, with human review required for every change.
+This project was developed with AI assistance for tests and documentation, with human review required for every change.
+
+![Resource browser](.github/assets/screenshots/browser.png)
+
+<details>
+<summary>More screenshots</summary>
+
+Restart triage for a crashing pod, with events, describe output and logs from before and after the restart.
+
+![Restart triage](.github/assets/screenshots/triage.png)
+
+The home report gives a quick pulse of the current namespace.
+
+![Home report](.github/assets/screenshots/home.png)
+
+</details>
 
 ## Feature showcase
 
@@ -123,17 +138,27 @@ With straight.el:
 (require 'kubect)
 ```
 
-Kubect does not require a particular package manager or archive.  After the
-first installation, bind `kubect-prefix-map` as shown above.
+Kubect does not require a particular package manager or archive.
 
 ## Quick start
 
-Bind `kubect-prefix-map`, then use `C-c k b` to open a resource browser.  In a
-session buffer, `g` refreshes, `RET` views a manifest, `D` describes, `l` opens
-logs, `w` toggles a timed refresh, `c` and `n` change scope, `C-c f` filters a
-named table column, and `?` opens the
-available command menu when Transient is installed.  `C-c k .` opens the home
-report. `C-c k B` switches live sessions.
+Bind the Kubect prefix map to a key of your choice:
+
+```elisp
+(global-set-key (kbd "C-c k") kubect-prefix-map)
+```
+
+Then `C-c k b` opens a resource browser, `C-c k .` opens the home report and
+`C-c k B` switches between live sessions.
+
+In a session buffer:
+
+- `g` refreshes and `w` toggles a timed refresh
+- `RET` views a manifest and `D` describes the resource
+- `l` opens logs
+- `c` and `n` change context and namespace
+- `C-c f` filters a named table column
+- `?` opens the command menu when Transient is installed
 
 Use `C-c <left>` and `C-c <right>` to move through a session's browsing
 history, including its scope, filters, and sort order.
