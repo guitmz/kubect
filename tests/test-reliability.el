@@ -49,6 +49,32 @@
         (kubect-report-visit)))
     (should (equal visited '("pods" "api-123" "dev" "payments" nil)))))
 
+(ert-deftest kubect-graph-pod-references-and-referrers ()
+  (let* ((spec '((serviceAccountName . "app") (nodeName . "node1")
+                 (volumes . (((persistentVolumeClaim . ((claimName . "data"))))
+                             ((projected . ((sources . (((secret . ((name . "keys")))))))))))
+                 (imagePullSecrets . (((name . "registry"))))))
+         (pod `((metadata . ((name . "api"))) (spec . ,spec))))
+    (should (member "persistentvolumeclaim/data" (kubect--pod-references spec)))
+    (should (member "secret/keys" (kubect--pod-references spec)))
+    (should (member "secret/registry" (kubect--pod-references spec)))
+    (should (member "serviceaccount/app" (kubect--pod-references spec)))
+    (should (member "node/node1" (kubect--pod-references spec)))
+    (cl-letf (((symbol-function 'kubect--kubectl-json)
+               (lambda (&rest args)
+                 (should (equal args '("--context" "dev" "--namespace" "team"
+                                       "get" "pods" "-o" "json")))
+                 `((items . (,pod))))))
+      (let* ((text (kubect--graph-pod-referrers "secrets" "keys" "dev" "team"))
+             (pos (string-match "pod/api" text)))
+        (should pos)
+        (should (equal (get-text-property pos 'kubect-resource-target text)
+                       '(:kind "pods" :name "api" :context "dev" :namespace "team" :action view)))))
+    (cl-letf (((symbol-function 'kubect--kubectl-json)
+               (lambda (&rest _) (error "forbidden"))))
+      (should (string-match-p "unavailable: forbidden"
+                              (kubect--graph-pod-referrers "secret" "keys" "dev" "team"))))))
+
 (ert-deftest kubect-alerts-render_configured_pod_and_namespace_alerts ()
   (let* ((pod '((metadata . ((name . "api") (namespace . "payments")))
                 (status . ((phase . "Running")
@@ -106,6 +132,38 @@
     (should (member "--as" args))
     (with-current-buffer displayed
       (should (string-match-p "yes" (buffer-string))))))
+
+(ert-deftest kubect-rbac-inspect-renders-denied-decision ()
+  (let (displayed)
+    (cl-letf (((symbol-function 'kubect--kubectl-output)
+               (lambda (&rest _) (error "kubectl failed (exit 1): auth can-i\nstdout:\nno")))
+              ((symbol-function 'kubect--display-buffer) (lambda (buffer) (setq displayed buffer))))
+      (kubect-rbac-inspect "delete" "pods" "" "dev" "payments"))
+    (with-current-buffer displayed
+      (should (string-match-p "^  no$" (buffer-string))))))
+
+(ert-deftest kubect-connection-hint-recognises-connection-errors ()
+  (should (kubect--connection-hint "Unable to connect to the server"))
+  (should-not (kubect--connection-hint "NotFound")))
+
+(ert-deftest kubect-apply-edit-buffer-targets-edited-context ()
+  (let (command)
+    (with-temp-buffer
+      (setq-local kubect--edit-target '(:kind "configmap" :name "cm" :context "ctx" :namespace "ns"))
+      (cl-letf (((symbol-function 'kubect--confirm-write) (lambda (&rest _) t))
+                ((symbol-function 'kubect--ensure-kubectl) (lambda () "kubectl"))
+                ((symbol-function 'compilation-start)
+                 (lambda (cmd &rest _) (setq command cmd) (generate-new-buffer " apply"))))
+        (kubect-apply-edit-buffer)))
+    (should (string-match-p "--context ctx --namespace ns apply" command))))
+
+(ert-deftest kubect-remote-file-buffer-keeps-target-after-mode-setup ()
+  (cl-letf (((symbol-function 'kubect--kubectl-output) (lambda (&rest _) "data"))
+            ((symbol-function 'kubect--display-buffer) #'ignore))
+    (kubect--open-remote-file "ctx" "ns" "pod" nil "/tmp/a.txt")
+    (with-current-buffer "*kubect file ctx/ns pod:/tmp/a.txt*"
+      (should (equal (plist-get kubect--remote-file-target :path) "/tmp/a.txt"))
+      (kill-buffer))))
 
 (ert-deftest kubect-network-explorer-prompt-uses-session-scope ()
   "The resource picker must receive context before namespace."

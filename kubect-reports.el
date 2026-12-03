@@ -102,7 +102,7 @@ When COMPACT is non-nil, omit the extra trailing blank line."
   "Show a read only kubect report with TITLE and BODY.
 HEADER, when non-nil, becomes the report buffer header line.
 STATE stores extra report-local metadata such as URL lists."
-  (let ((buffer (get-buffer-create
+  (let ((buffer (kubect--get-buffer-create
                  (kubect--compilation-buffer-name title context namespace))))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
@@ -438,6 +438,36 @@ With a prefix ARG, prefer all namespaces."
               (list :kind kind :name name :context context :namespace namespace
                     :action (or action 'view))))
 
+(defun kubect--graph-pod-referrers (kind name context namespace)
+  "Find pods in NAMESPACE that explicitly reference KIND and NAME."
+  (let* ((kind (pcase (downcase kind)
+                 ((or "configmap" "configmaps") "configmap")
+                 ((or "secret" "secrets") "secret")
+                 ((or "persistentvolumeclaim" "persistentvolumeclaims" "pvc") "persistentvolumeclaim")
+                 ((or "serviceaccount" "serviceaccounts" "sa") "serviceaccount")))
+         (ref (and kind (format "%s/%s" kind name))))
+    (when (and ref (stringp namespace) (not (string-empty-p namespace))
+               (not (equal namespace kubect-all-namespaces-token)))
+      (condition-case err
+          (let* ((data (apply #'kubect--kubectl-json
+                              (append (kubect--kubectl-base-args context namespace)
+                                      '("get" "pods" "-o" "json"))))
+                 (pods (seq-filter
+                        (lambda (pod)
+                          (member ref (kubect--pod-references (alist-get 'spec pod))))
+                        (alist-get 'items data))))
+            (if pods
+                (mapconcat
+                 (lambda (pod)
+                   (let ((pod-name (alist-get 'name (alist-get 'metadata pod))))
+                     (format "    <- reference: %s\n"
+                             (kubect--report-target (format "pod/%s" pod-name)
+                                                    "pods" pod-name context namespace))))
+                 pods "")
+              "    <- pod references: none\n"))
+        (error (format "    <- pod references unavailable: %s\n"
+                       (error-message-string err)))))))
+
 (defun kubect--resource-graph-body (resource)
   "Return a compact, navigable dependency graph for RESOURCE."
   (pcase-let* ((`(:kind ,kind :name ,name :context ,context :namespace ,namespace) resource)
@@ -449,8 +479,10 @@ With a prefix ARG, prefer all namespaces."
                (spec (or (alist-get 'template (plist-get summary :spec))
                          (plist-get summary :spec)))
                (pod-spec (or (alist-get 'spec spec) spec))
-               (config-refs (and (eq kubect-graph-depth 'full)
-                                 (kubect--pod-config-refs pod-spec)))
+               (refs (and (eq kubect-graph-depth 'full)
+                          (kubect--pod-references pod-spec)))
+               (referrers (and (eq kubect-graph-depth 'full)
+                               (kubect--graph-pod-referrers kind name context namespace)))
                (root (kubect--report-target (format "%s/%s" kind name)
                                             kind name context namespace)))
     (concat
@@ -475,19 +507,21 @@ With a prefix ARG, prefer all namespaces."
               (if (and pods (memq kubect-graph-depth '(workload full)))
                   (concat (mapconcat
                            (lambda (pod)
-                             (format "      -> %s"
+                             (format "      -> selected: %s"
                                      (kubect--report-target (format "pod/%s" pod)
                                                             "pods" pod context namespace)))
                            pods "\n") "\n")
                 "      -> pods: none resolved\n")
-              (if config-refs
+              (if refs
                   (concat (mapconcat
                            (lambda (ref)
                              (pcase-let ((`(,ref-kind ,ref-name) (split-string ref "/" t)))
-                               (format "    -> config: %s"
-                                       (kubect--report-target ref ref-kind ref-name context namespace))))
-                           config-refs "\n") "\n")
-                "    -> config: none\n")))
+                               (format "    -> reference: %s"
+                                       (kubect--report-target ref ref-kind ref-name context
+                                                              (if (equal ref-kind "node") "" namespace)))))
+                           refs "\n") "\n")
+                "    -> references: none\n")
+              referrers))
      (kubect--report-footer "RET opens the node at point." t))))
 
 (defun kubect-resource-graph (&optional arg)
@@ -639,7 +673,6 @@ With a prefix ARG, prefer all namespaces."
   (unless (derived-mode-p 'kubect-report-mode)
     (user-error "Current buffer is not a Kubect report"))
   (let ((text (buffer-substring-no-properties (point-min) (point-max))))
-    (setq text (replace-regexp-in-string "^## " "## " text))
     (kill-new text)
     (message "Kubect report copied as Markdown")))
 
@@ -650,15 +683,20 @@ With a prefix ARG, prefer all namespaces."
                 (kubect--resource-for-command))
                (pod (or (and (member (kubect--singular-kind kind) '("pod" "pods")) name)
                         (ignore-errors (kubect--pod-for-resource kind name context namespace))))
-               (describe (kubect--kubectl-output "--context" context "--namespace" namespace
-                                                  "describe" (kubect--singular-kind kind) name))
+               (describe (apply #'kubect--kubectl-output
+                                (append (kubect--kubectl-base-args context namespace)
+                                        (list "describe" (kubect--singular-kind kind) name))))
                (events (kubect--resource-event-items kind name context namespace 20))
-               (logs (when pod (kubect--kubectl-output "--context" context "--namespace" namespace
-                                                       "logs" (format "--tail=%d" kubect-default-log-tail) pod)))
+               (logs (when pod
+                       (condition-case err
+                           (apply #'kubect--kubectl-output
+                                  (append (kubect--kubectl-base-args context namespace)
+                                          (list "logs" (format "--tail=%d" kubect-default-log-tail) pod)))
+                         (error (error-message-string err)))))
                (body (concat (kubect--report-title "incident bundle" (format "%s/%s" kind name))
                              (kubect--report-section "Describe" (concat describe "\n"))
                              (kubect--report-section "Recent Events"
-                                                      (concat (or (mapconcat #'kubect--event-item-line events "\n") "none") "\n"))
+                                                      (concat (if events (mapconcat #'kubect--event-item-line events "\n") "none") "\n"))
                              (kubect--report-section "Log Snapshot" (concat (or logs "No pod resolved") "\n"))
                              (kubect--report-footer "M-x kubect-export-report-markdown copies this bundle."))))
     (kubect--show-report-buffer "incident bundle" body context namespace arg
@@ -669,7 +707,8 @@ With a prefix ARG, prefer all namespaces."
   "Compare the resource at point between LEFT-CONTEXT and RIGHT-CONTEXT."
   (interactive (list (kubect--completing-read "Left context: " (kubect--list-contexts))
                      (kubect--completing-read "Right context: " (kubect--list-contexts)) current-prefix-arg))
-  (pcase-let* ((`(:kind ,kind :name ,name :namespace ,namespace) (kubect--resource-for-command))
+  (pcase-let* ((`(:kind ,kind :name ,name :context ,_context :namespace ,namespace)
+                (kubect--resource-for-command))
                (left (kubect--resource-json kind name left-context namespace))
                (right (kubect--resource-json kind name right-context namespace))
                (left-text (kubect--json-pretty-string left))
@@ -683,10 +722,15 @@ With a prefix ARG, prefer all namespaces."
                      (kubect--completing-read "Resource: " kubect-resource-shortcuts)
                      (read-string "Impersonate user/serviceaccount (optional): ") nil nil current-prefix-arg))
   (let* ((context (or context (kubect-current-context))) (namespace (or namespace (kubect-current-namespace)))
-         (answer (apply #'kubect--kubectl-output
-                        (append (kubect--kubectl-base-args context namespace)
-                                (list "auth" "can-i" verb resource)
-                                (unless (string-empty-p subject) (list "--as" subject)))))
+         (answer (condition-case err
+                     (apply #'kubect--kubectl-output
+                            (append (kubect--kubectl-base-args context namespace)
+                                    (list "auth" "can-i" verb resource)
+                                    (unless (string-empty-p subject) (list "--as" subject))))
+                   ;; can-i exits 1 when the answer is no.
+                   (error (if (string-match-p "stdout:\nno\\b" (error-message-string err))
+                              "no"
+                            (signal (car err) (cdr err))))))
          (body (concat (kubect--report-title "rbac" (format "%s %s" verb resource))
                        (kubect--report-section "Decision" (concat "  " answer "\n"))
                        (kubect--report-footer))))
@@ -843,7 +887,7 @@ remain authoritative for context and ordinary namespace scopes."
             (push (format "  HIGH     %s runs as UID 0" name) lines))
           (when (or (string-empty-p image) (string-suffix-p ":latest" image)
                     (and (not (string-match-p "@" image))
-                         (not (string-match-p ":" (car (split-string image "@"))))))
+                         (not (string-match-p ":" (file-name-nondirectory image)))))
             (push (format "  MEDIUM   %s uses an unpinned image: %s" name image) lines))
           (unless (and (alist-get 'cpu limits) (alist-get 'memory limits))
             (push (format "  MEDIUM   %s lacks CPU or memory limits" name) lines)))))
@@ -969,7 +1013,7 @@ remain authoritative for context and ordinary namespace scopes."
                                                   pods "\n") "\n")
                                "  No pods resolved from workload selector\n"))
      (kubect--report-section "Recent Events"
-                             (concat (or (mapconcat #'kubect--event-item-line events "\n") "  none") "\n"))
+                             (concat (if events (mapconcat #'kubect--event-item-line events "\n") "  none") "\n"))
      (kubect--report-footer "RET opens a pod. l/D/V work on report targets." t))))
 
 (defun kubect-rollout-watch (&optional arg)
@@ -1045,77 +1089,57 @@ remain authoritative for context and ordinary namespace scopes."
 
 (defun kubect--top-number (value)
   "Return a sortable numeric score for kubectl top VALUE."
-  (cond
-   ((or (null value) (string-empty-p value)) 0)
-   ((string-match "\\`\\([0-9.]+\\)n\\'" value)
-    (/ (string-to-number (match-string 1 value)) 1000000.0))
-   ((string-match "\\`\\([0-9.]+\\)m\\'" value)
-    (string-to-number (match-string 1 value)))
-   ((string-match "\\`\\([0-9.]+\\)Ki\\'" value)
-    (/ (string-to-number (match-string 1 value)) 1024.0))
-   ((string-match "\\`\\([0-9.]+\\)Mi\\'" value)
-    (string-to-number (match-string 1 value)))
-   ((string-match "\\`\\([0-9.]+\\)Gi\\'" value)
-    (* 1024.0 (string-to-number (match-string 1 value))))
-   (t
-    (string-to-number value))))
+  (if (and value (string-suffix-p "i" value))
+      (kubect--memory-mib value)
+    (kubect--cpu-millicores value)))
+
+(defconst kubect--quantity-factors
+  `(("n" . 1e-9) ("u" . 1e-6) ("m" . 1e-3) ("" . 1.0)
+    ("k" . 1e3) ("K" . 1e3) ("M" . 1e6) ("G" . 1e9) ("T" . 1e12) ("P" . 1e15) ("E" . 1e18)
+    ("Ki" . 1024.0) ("Mi" . ,(expt 1024.0 2)) ("Gi" . ,(expt 1024.0 3))
+    ("Ti" . ,(expt 1024.0 4)) ("Pi" . ,(expt 1024.0 5)) ("Ei" . ,(expt 1024.0 6)))
+  "Multipliers for Kubernetes quantity suffixes.")
+
+(defun kubect--quantity (value)
+  "Return Kubernetes quantity VALUE in base units."
+  (let ((case-fold-search nil))
+    (cond
+     ((numberp value) (float value))
+     ((and (stringp value)
+           (string-match "\\`\\([0-9.]+\\(?:e[0-9]+\\)?\\)\\([a-zA-Z]*\\)\\'" value))
+      (* (string-to-number (match-string 1 value))
+         (or (cdr (assoc (match-string 2 value) kubect--quantity-factors)) 0.0)))
+     (t (float (string-to-number (or value "")))))))
 
 (defun kubect--cpu-millicores (value)
   "Return VALUE converted to millicores."
-  (cond
-   ((or (null value) (equal value "")) 0.0)
-   ((numberp value) (* 1000.0 value))
-   ((string-match "\\`\\([0-9.]+\\)n\\'" value)
-    (/ (string-to-number (match-string 1 value)) 1000000.0))
-   ((string-match "\\`\\([0-9.]+\\)u\\'" value)
-    (/ (string-to-number (match-string 1 value)) 1000.0))
-   ((string-match "\\`\\([0-9.]+\\)m\\'" value)
-    (string-to-number (match-string 1 value)))
-   (t
-    (* 1000.0 (string-to-number (format "%s" value))))))
+  (* 1000.0 (kubect--quantity value)))
 
 (defun kubect--memory-mib (value)
   "Return VALUE converted to MiB."
-  (cond
-   ((or (null value) (equal value "")) 0.0)
-   ((numberp value) (/ value (float (* 1024 1024))))
-   ((string-match "\\`\\([0-9.]+\\)Ki\\'" value)
-    (/ (string-to-number (match-string 1 value)) 1024.0))
-   ((string-match "\\`\\([0-9.]+\\)Mi\\'" value)
-    (string-to-number (match-string 1 value)))
-   ((string-match "\\`\\([0-9.]+\\)Gi\\'" value)
-    (* 1024.0 (string-to-number (match-string 1 value))))
-   ((string-match "\\`\\([0-9.]+\\)Ti\\'" value)
-    (* 1024.0 1024.0 (string-to-number (match-string 1 value))))
-   ((string-match "\\`\\([0-9.]+\\)K\\'" value)
-    (/ (* 1000.0 (string-to-number (match-string 1 value))) 1048576.0))
-   ((string-match "\\`\\([0-9.]+\\)M\\'" value)
-    (/ (* 1000000.0 (string-to-number (match-string 1 value))) 1048576.0))
-   ((string-match "\\`\\([0-9.]+\\)G\\'" value)
-    (/ (* 1000000000.0 (string-to-number (match-string 1 value))) 1048576.0))
-   (t
-    (/ (string-to-number (format "%s" value)) (float (* 1024 1024))))))
+  (/ (kubect--quantity value) 1048576.0))
 
-(defun kubect--pod-resource-total (pod resource parser)
-  "Return POD RESOURCE total with init-container max semantics using PARSER."
+(defun kubect--pod-resource-total (pod resource parser &optional field)
+  "Return POD RESOURCE total with init-container max semantics using PARSER.
+FIELD is `requests' (the default, which adds pod overhead) or `limits'."
   (let* ((spec (alist-get 'spec pod))
          (containers (alist-get 'containers spec))
          (init-containers (alist-get 'initContainers spec))
          (app-sum
           (cl-loop for container in containers
                    sum (funcall parser
-                                (or (alist-get resource (alist-get 'requests (alist-get 'resources container)))
+                                (or (alist-get resource (alist-get (or field 'requests) (alist-get 'resources container)))
                                     0.0))))
          (init-max
           (cl-loop for container in init-containers
                    maximize (funcall parser
-                                     (or (alist-get resource (alist-get 'requests (alist-get 'resources container)))
+                                     (or (alist-get resource (alist-get (or field 'requests) (alist-get 'resources container)))
                                          0.0)) into current
                    finally return (or current 0.0)))
          (overhead
-          (funcall parser
-                   (or (alist-get resource (alist-get 'overhead spec))
-                       0.0))))
+          (if (eq field 'limits)
+              0.0
+            (funcall parser (or (alist-get resource (alist-get 'overhead spec)) 0.0)))))
     (+ (max app-sum init-max) overhead)))
 
 (defun kubect--node-capacity-top-map (output)
@@ -1151,13 +1175,13 @@ remain authoritative for context and ordinary namespace scopes."
                               sum (kubect--pod-resource-total pod 'cpu #'kubect--cpu-millicores)))
                     (cpu-limits
                      (cl-loop for pod in node-pods
-                              sum (kubect--pod-limit-total pod 'cpu #'kubect--cpu-millicores)))
+                              sum (kubect--pod-resource-total pod 'cpu #'kubect--cpu-millicores 'limits)))
                     (memory-requests
                      (cl-loop for pod in node-pods
                               sum (kubect--pod-resource-total pod 'memory #'kubect--memory-mib)))
                     (memory-limits
                      (cl-loop for pod in node-pods
-                              sum (kubect--pod-limit-total pod 'memory #'kubect--memory-mib)))
+                              sum (kubect--pod-resource-total pod 'memory #'kubect--memory-mib 'limits)))
                     (top-row (cdr (assoc node-name top-map)))
                     (cpu-util (kubect--cpu-millicores
                                (alist-get "CPU(cores)" top-row nil nil #'equal)))
@@ -1520,7 +1544,7 @@ remain authoritative for context and ordinary namespace scopes."
                             context namespace))
           :context context
           :namespace namespace
-          :columns (split-string (car (split-string output "\n" t)) "[[:space:]]+" t)
+          :columns (split-string (or (car (split-string output "\n" t)) "") "[[:space:]]+" t)
           :rows (kubect--parse-top-output output)
           :sort "CPU(cores)"
           :refresh-fn (lambda (state)
@@ -1572,10 +1596,9 @@ remain authoritative for context and ordinary namespace scopes."
       (kubect--show-report-buffer
        (format "top pod %s" name)
        (concat
-        (kubect--kubectl-output
-         "--context" context
-         "--namespace" namespace
-         "top" "pod" name "--containers=true")
+        (apply #'kubect--kubectl-output
+                 (append (kubect--kubectl-base-args context namespace)
+                         (list "top" "pod" name "--containers=true")))
         "\n")
        context namespace arg
        (format "Top pod: %s/%s" context namespace)))
@@ -1597,10 +1620,9 @@ remain authoritative for context and ordinary namespace scopes."
           (kubect--show-report-buffer
            (format "top pod %s" pod)
            (concat
-            (kubect--kubectl-output
-             "--context" context
-             "--namespace" namespace
-             "top" "pod" pod "--containers=true")
+            (apply #'kubect--kubectl-output
+                   (append (kubect--kubectl-base-args context namespace)
+                           (list "top" "pod" pod "--containers=true")))
             "\n")
            context namespace arg
            (format "Top pod: %s/%s" context namespace))))))))
@@ -1610,7 +1632,7 @@ remain authoritative for context and ordinary namespace scopes."
   (let* ((first (car resources))
          (context (plist-get first :context))
          (namespace (plist-get first :namespace))
-         (buffer (get-buffer-create
+         (buffer (kubect--get-buffer-create
                   (kubect--compilation-buffer-name "bulk top summary" context namespace))))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
@@ -1622,10 +1644,9 @@ remain authoritative for context and ordinary namespace scopes."
             (insert (format "== %s ==\n\n" (kubect--bulk-resource-label resource)))
             (if pod
                 (insert
-                 (kubect--kubectl-output
-                  "--context" ctx
-                  "--namespace" ns
-                  "top" "pod" pod "--containers=true")
+                 (apply #'kubect--kubectl-output
+                        (append (kubect--kubectl-base-args ctx ns)
+                                (list "top" "pod" pod "--containers=true")))
                  "\n")
               (insert "No pod could be resolved for this resource\n"))
             (insert "\n")))

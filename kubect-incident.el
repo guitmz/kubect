@@ -16,7 +16,6 @@ Unhealthy rows prefer events scoped to the resolved pod."
       (pcase-let* ((`(:kind ,kind :name ,name :context ,context :namespace ,namespace)
                     (kubect--current-line-resource-plist))
                    (pod (or (kubect--pod-for-resource kind name context namespace)
-                            (and (member kind '("pod" "pods")) name)
                             (kubect--read-pod context namespace))))
         (kubect--record-session-command "incident-events" (format "pod/%s" pod))
         (kubect--events-for-resource "pod" pod context namespace arg))
@@ -30,7 +29,6 @@ Unhealthy rows prefer events scoped to the resolved pod."
       (pcase-let* ((`(:kind ,kind :name ,name :context ,context :namespace ,namespace)
                     (kubect--current-line-resource-plist))
                    (pod (or (kubect--pod-for-resource kind name context namespace)
-                            (and (member kind '("pod" "pods")) name)
                             (kubect--read-pod context namespace)))
                    (selector (kubect--event-field-selector "pod" pod)))
         (kubect--record-session-command "incident-watch-events" (format "pod/%s" pod))
@@ -49,78 +47,42 @@ Unhealthy rows prefer events scoped to the resolved pod."
                  :name pod))))
     (kubect-watch-events-for-resource arg)))
 
-(defun kubect--restart-window-log-sections (pod container context namespace)
-  "Return restart-window log sections for POD."
-  (let* ((status (kubect--pod-container-status pod container context namespace))
-         (last-terminated (alist-get 'terminated (alist-get 'lastState status)))
-         (running-state (alist-get 'running (alist-get 'state status)))
-         (timestamp (or (alist-get 'finishedAt last-terminated)
-                        (alist-get 'startedAt running-state)))
-         (since-time (and timestamp
-                          (kubect--rfc3339-minus-seconds
-                           timestamp kubect-restart-log-padding-seconds)))
-         (current-lines
-          (apply #'kubect--kubectl-output
-                 (append (kubect--kubectl-base-args context namespace)
-                         (list "logs" (format "--tail=%d" kubect-default-log-tail) pod)
-                         (when since-time
-                           (list (format "--since-time=%s" since-time)))
-                         (when container
-                           (list "-c" container)))))
-         (previous-lines
-          (when last-terminated
-            (apply #'kubect--kubectl-output
-                   (append (kubect--kubectl-base-args context namespace)
-                           (list "logs" "--previous=true" (format "--tail=%d" kubect-default-log-tail) pod)
-                           (when since-time
-                             (list (format "--since-time=%s" since-time)))
-                           (when container
-                             (list "-c" container)))))))
-    (list :since-time since-time
-          :anchor "container restart"
-          :previous previous-lines
-          :current current-lines)))
-
 (defun kubect--restart-window-log-data (pod container context namespace options)
   "Return restart-window log data for POD using OPTIONS."
-  (if-let* ((explicit-since-time (plist-get options :since-time)))
-      (let ((current-lines
-             (apply #'kubect--kubectl-output
-                    (append (kubect--kubectl-base-args context namespace)
-                            (list "logs" (format "--tail=%d" kubect-default-log-tail) pod
-                                  (format "--since-time=%s" explicit-since-time))
-                            (when container
-                              (list "-c" container)))))
-            (previous-lines
-             (apply #'kubect--kubectl-output
-                    (append (kubect--kubectl-base-args context namespace)
-                            (list "logs" "--previous=true" (format "--tail=%d" kubect-default-log-tail)
-                                  pod (format "--since-time=%s" explicit-since-time))
-                            (when container
-                              (list "-c" container))))))
-        (list :since-time explicit-since-time
-              :anchor "rollout window"
-              :previous previous-lines
-              :current current-lines))
-    (kubect--restart-window-log-sections pod container context namespace)))
+  (let* ((explicit (plist-get options :since-time))
+         (status (unless explicit
+                   (kubect--pod-container-status pod container context namespace)))
+         (last-terminated (alist-get 'terminated (alist-get 'lastState status)))
+         (timestamp (or (alist-get 'finishedAt last-terminated)
+                        (alist-get 'startedAt (alist-get 'running (alist-get 'state status)))))
+         (since-time (or explicit
+                         (and timestamp
+                              (kubect--rfc3339-minus-seconds
+                               timestamp kubect-restart-log-padding-seconds))))
+         (log-options (and since-time (list :since-time since-time))))
+    (list :since-time since-time
+          :anchor (if explicit "rollout window" "container restart")
+          ;; A container that never restarted has no previous logs.
+          :previous (when (or explicit last-terminated)
+                      (ignore-errors
+                        (kubect--bulk-log-snapshot-output
+                         pod container context namespace (append '(:previous t) log-options))))
+          :current (kubect--bulk-log-snapshot-output
+                    pod container context namespace log-options))))
 
-(defun kubect--restart-window-log-output (pod container context namespace options)
-  "Return restart-window log output for POD."
-  (let* ((sections (kubect--restart-window-log-data pod container context namespace options))
+(defun kubect--restart-window-log-output (pod container context namespace options &optional data)
+  "Return restart-window log output for POD, reusing DATA when given."
+  (let* ((sections (or data (kubect--restart-window-log-data pod container context namespace options)))
          (since-time (plist-get sections :since-time))
-         (anchor (plist-get sections :anchor))
-         (previous-lines (plist-get sections :previous))
-         (current-lines (plist-get sections :current)))
+         (previous-lines (plist-get sections :previous)))
     (concat
      (if since-time
-         (format "Window starts at %s (%s)\n\n" since-time anchor)
+         (format "Window starts at %s (%s)\n\n" since-time (plist-get sections :anchor))
        "No restart timestamp found; falling back to current logs.\n\n")
      (when previous-lines
-       (concat "== Previous container ==\n\n"
-               previous-lines
-               "\n\n"))
+       (concat "== Previous container ==\n\n" previous-lines "\n\n"))
      "== Current container ==\n\n"
-     current-lines)))
+     (plist-get sections :current))))
 
 (defun kubect-incident-describe-resource (&optional arg)
   "Open an incident-focused describe buffer for the current row.
@@ -131,7 +93,6 @@ Unhealthy rows prefer a pod-centered report with recent events first."
       (pcase-let* ((`(:kind ,kind :name ,name :context ,context :namespace ,namespace)
                     (kubect--current-line-resource-plist))
                    (pod (or (kubect--pod-for-resource kind name context namespace)
-                            (and (member kind '("pod" "pods")) name)
                             (kubect--read-pod context namespace)))
                    (pod-resource (list :kind "pod"
                                        :name pod
@@ -139,10 +100,9 @@ Unhealthy rows prefer a pod-centered report with recent events first."
                                        :namespace namespace))
                    (events (kubect--event-summary-lines-for-resource pod-resource))
                    (describe-output
-                    (kubect--kubectl-output
-                     "--context" context
-                     "--namespace" namespace
-                     "describe" "pod" pod)))
+                    (apply #'kubect--kubectl-output
+                           (append (kubect--kubectl-base-args context namespace)
+                                   (list "describe" "pod" pod)))))
         (kubect--record-session-command "incident-describe" (format "pod/%s" pod))
         (kubect--show-report-buffer
          (format "incident describe %s" pod)
@@ -197,7 +157,6 @@ Healthy rows fall back to `kubect-debug-restarts-resource'."
       (pcase-let* ((`(:kind ,kind :name ,name :context ,context :namespace ,namespace)
                     (kubect--current-line-resource-plist))
                    (pod (or (kubect--pod-for-resource kind name context namespace)
-                            (and (member kind '("pod" "pods")) name)
                             (kubect--read-pod context namespace)))
                    (resource-options (kubect--effective-log-snapshot-options
                                       (list :kind kind :name name :context context :namespace namespace)
@@ -211,13 +170,12 @@ Healthy rows fall back to `kubect-debug-restarts-resource'."
                                        :namespace namespace))
                    (events (kubect--event-summary-lines-for-resource pod-resource))
                    (describe-output
-                   (kubect--kubectl-output
-                     "--context" context
-                     "--namespace" namespace
-                     "describe" "pod" pod))
+                    (apply #'kubect--kubectl-output
+                           (append (kubect--kubectl-base-args context namespace)
+                                   (list "describe" "pod" pod))))
                    (restart-window-logs
-                    (kubect--bulk-log-snapshot-output
-                     pod container context namespace resource-options))
+                    (kubect--restart-window-log-output
+                     pod container context namespace resource-options restart-data))
                    (window-header
                     (if-let* ((since-time (plist-get restart-data :since-time)))
                         (format "Restart triage: %s/%s window=%s (%s)"
@@ -266,13 +224,12 @@ Healthy rows fall back to `kubect-debug-restarts-resource'."
            (events (kubect--event-summary-lines-for-resource
                     (list :kind kind :name name :context context :namespace namespace)))
            (history-output
-            (kubect--kubectl-output
-             "--context" context
-             "--namespace" namespace
-             "rollout" "history" (format "deployment/%s" name)))
+            (apply #'kubect--kubectl-output
+                   (append (kubect--kubectl-base-args context namespace)
+                           (list "rollout" "history" (format "deployment/%s" name)))))
            (log-output
-            (kubect--bulk-log-snapshot-output
-             pod container context namespace resource-options))
+            (kubect--restart-window-log-output
+             pod container context namespace resource-options restart-data))
            (window-header
             (if-let* ((since-time (plist-get restart-data :since-time)))
                 (format "Rollout triage: %s/%s window=%s (%s)"

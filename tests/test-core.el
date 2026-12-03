@@ -5,7 +5,8 @@
 (ert-deftest kubect-memory-unit-conversions ()
   (dolist (example '(("1048576" . 1.0) ("1024Ki" . 1.0)
                      ("1Gi" . 1024.0) ("1048.576K" . 1.0)
-                     ("1.048576M" . 1.0) ("1G" . 953.67431640625)))
+                     ("1.048576M" . 1.0) ("1G" . 953.67431640625)
+                     ("1288490188800m" . 1228.8) ("1Ti" . 1048576.0)))
     (should (< (abs (- (kubect--memory-mib (car example)) (cdr example)))
                0.000001))))
 
@@ -172,18 +173,18 @@
     (cl-letf (((symbol-function 'kubect--kubectl-output)
                (lambda (&rest _args)
                  (string-join
-                  '("NAMESPACE NAME READY STATUS RESTARTS AGE"
-                    "default api-1 0/1 Running 2 10m"
-                    "ops worker-2 0/1 Running 7 1m"
-                    "default web-3 1/1 Running 0 30m")
+                  '("NAMESPACE   NAME       READY   STATUS    RESTARTS   AGE"
+                    "default     api-1      0/1     Running   2          10m"
+                    "ops         worker-2   0/1     Running   7          1m"
+                    "default     web-3      1/1     Running   0          30m")
                   "\n"))))
       (should
        (equal (kubect--table-output session)
               (string-join
-               '("NAMESPACE NAME READY STATUS RESTARTS AGE"
-                 "ops worker-2 0/1 Running 7 1m"
-                 "default api-1 0/1 Running 2 10m"
-                 "default web-3 1/1 Running 0 30m")
+               '("NAMESPACE   NAME       READY   STATUS    RESTARTS   AGE"
+                 "ops         worker-2   0/1     Running   7          1m"
+                 "default     api-1      0/1     Running   2          10m"
+                 "default     web-3      1/1     Running   0          30m")
                "\n"))))))
 
 (ert-deftest kubect-table-output-sorts-by_age_ascending ()
@@ -199,18 +200,18 @@
     (cl-letf (((symbol-function 'kubect--kubectl-output)
                (lambda (&rest _args)
                  (string-join
-                  '("NAMESPACE NAME READY STATUS RESTARTS AGE"
-                    "default api-1 0/1 Running 2 10m"
-                    "ops worker-2 0/1 Running 7 30s"
-                    "default web-3 1/1 Running 0 1h")
+                  '("NAMESPACE   NAME       READY   STATUS    RESTARTS       AGE"
+                    "default     api-1      0/1     Running   2 (5m ago)     3m20s"
+                    "ops         worker-2   0/1     Running   7              30s"
+                    "default     web-3      1/1     Running   0              2d3h")
                   "\n"))))
       (should
        (equal (kubect--table-output session)
               (string-join
-               '("NAMESPACE NAME READY STATUS RESTARTS AGE"
-                 "ops worker-2 0/1 Running 7 30s"
-                 "default api-1 0/1 Running 2 10m"
-                 "default web-3 1/1 Running 0 1h")
+               '("NAMESPACE   NAME       READY   STATUS    RESTARTS       AGE"
+                 "ops         worker-2   0/1     Running   7              30s"
+                 "default     api-1      0/1     Running   2 (5m ago)     3m20s"
+                 "default     web-3      1/1     Running   0              2d3h")
                "\n"))))))
 
 (ert-deftest kubect-table-output-sorts-by_status_unhealthy_first ()
@@ -226,18 +227,18 @@
     (cl-letf (((symbol-function 'kubect--kubectl-output)
                (lambda (&rest _args)
                  (string-join
-                  '("NAMESPACE NAME READY STATUS RESTARTS AGE"
-                    "default web-3 1/1 Running 0 1h"
-                    "ops worker-2 0/1 Pending 0 30s"
-                    "default api-1 0/1 CrashLoopBackOff 7 10m")
+                  '("NAMESPACE   NAME       READY   STATUS             RESTARTS   AGE"
+                    "default     web-3      1/1     Running            0          1h"
+                    "ops         worker-2   0/1     Pending            0          30s"
+                    "default     api-1      0/1     CrashLoopBackOff   7          10m")
                   "\n"))))
       (should
        (equal (kubect--table-output session)
               (string-join
-               '("NAMESPACE NAME READY STATUS RESTARTS AGE"
-                 "default api-1 0/1 CrashLoopBackOff 7 10m"
-                 "ops worker-2 0/1 Pending 0 30s"
-                 "default web-3 1/1 Running 0 1h")
+               '("NAMESPACE   NAME       READY   STATUS             RESTARTS   AGE"
+                 "default     api-1      0/1     CrashLoopBackOff   7          10m"
+                 "ops         worker-2   0/1     Pending            0          30s"
+                 "default     web-3      1/1     Running            0          1h")
                "\n"))))))
 
 (ert-deftest kubect-prepare-edit-buffer-keymap-works-without-existing-local-map ()

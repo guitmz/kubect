@@ -2,13 +2,28 @@
 
 (require 'test-support)
 
+(ert-deftest kubect-event-selectors-apply-to-table ()
+  (let ((session (kubect-session-create :context "dev" :namespace "team"
+                                        :resource "events" :label-selector "app=api"
+                                        :field-selector "type=Warning"))
+        calls)
+    (cl-letf (((symbol-function 'kubect--kubectl-output)
+               (lambda (&rest args)
+                 (push args calls)
+                 "OBJECT\nPod/api")))
+      (kubect--table-output session)
+      (dolist (args calls)
+        (should (member "app=api" args))
+        (should (member "type=Warning" args)))
+      (should (= (length calls) 1)))))
+
 (ert-deftest kubect-event-object-at-point-finds-kind-name-token ()
   (with-temp-buffer
     (insert "2m Warning BackOff Pod/api-123 Back-off restarting failed container\n")
     (goto-char (point-min))
     (should (equal (kubect--event-object-at-point) "Pod/api-123"))))
 
-(ert-deftest kubect-event-output-keeps-visible-event-object-order-when-filtered ()
+(ert-deftest kubect-event-output-filters-rows ()
   (let ((session (kubect-session-create
                   :name "ctx/ns/events"
                   :context "ctx"
@@ -27,19 +42,14 @@
                     "1m          Warning   BackOff   Pod/api-1      restarting"
                     "2m          Normal    Pulled    Pod/worker-1   pulled image"
                     "3m          Warning   Failed    Pod/api-2      failed probe")
-                  "\n")))
-              ((symbol-function 'kubect--event-objects-for-session)
-               (lambda (_session)
-                 '("Pod/api-1" "Pod/worker-1" "Pod/api-2"))))
+                  "\n"))))
       (should
        (equal (kubect--table-output session)
               (string-join
                '("LAST SEEN   TYPE      REASON    OBJECT         MESSAGE"
                  "1m          Warning   BackOff   Pod/api-1      restarting"
                  "3m          Warning   Failed    Pod/api-2      failed probe")
-               "\n")))
-      (should (equal (kubect-session-event-objects session)
-                     '("Pod/api-1" "Pod/api-2"))))))
+               "\n"))))))
 
 (ert-deftest kubect-events-opens-events-session-from-project-state ()
   (let (captured)
@@ -562,6 +572,18 @@
                             (member "--since-time=2026-05-21T09:55:00Z" args))
                           calls))))))
 
+(ert-deftest kubect-rollout-window-logs-survive-missing-previous-container ()
+  (cl-letf (((symbol-function 'kubect--kubectl-output)
+             (lambda (&rest args)
+               (if (member "--previous=true" args)
+                   (error "previous terminated container not found")
+                 "current logs"))))
+    (let ((output (kubect--bulk-log-snapshot-output
+                   "api-123" "app" "ctx" "ns"
+                   '(:restart-window t :since-time "2026-05-21T10:10:00Z"))))
+      (should (string-match-p "current logs" output))
+      (should-not (string-match-p "Previous container" output)))))
+
 (ert-deftest kubect-effective-log-snapshot-options-prefers_rollout_timestamp ()
   (cl-letf (((symbol-function 'kubect--resource-rollout-since-time)
              (lambda (&rest _args)
@@ -608,8 +630,8 @@
          (equal (kubect--resource-at-point)
                 '(:kind "deployments"
                   :name "api-server"
-                  :namespace "staging"
-                  :context "ctx-a")))))))
+                  :context "ctx-a"
+                  :namespace "staging")))))))
 
 (ert-deftest kubect-yaml-field-path-at-point-builds-dotted-field-path ()
   (with-temp-buffer

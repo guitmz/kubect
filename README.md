@@ -70,7 +70,7 @@ Optional integrations are detected at runtime and are never required:
 - `transient` adds command dispatch menus. Ordinary key bindings remain usable
   without it.
 - `consult` improves completion. Standard `completing-read` is the fallback.
-- `yaml-mode` is used when editing manifests. Otherwise Kubect uses `text-mode`.
+- Manifests open with YAML highlighting. Kubect uses `yaml-mode` if installed, then the builtin `yaml-ts-mode` when its grammar is present, and plain `text-mode` otherwise.
 - `vterm`, `eat`, and `ghostel` can host exec sessions when selected. `term` is
   built in and remains the default.
 - `metrics-server` enables `kubectl top` data. Unavailable metrics produce a
@@ -134,6 +134,36 @@ logs, `w` toggles a timed refresh, `c` and `n` change scope, `C-c f` filters a
 named table column, and `?` opens the
 available command menu when Transient is installed.  `C-c k .` opens the home
 report. `C-c k B` switches live sessions.
+
+Use `C-c <left>` and `C-c <right>` to move through a session's browsing
+history, including its scope, filters, and sort order.
+
+Use `C-c l` for a label selector such as `app=api` and `C-c d` for a field
+selector such as `status.phase=Running`. Empty input clears the selector.
+Kubectl applies these selectors before returning results. They are cleared
+when the session changes context, namespace, or resource type.
+
+Use `C-c v` to select a resource view. The pod `placement` view shows the
+node, phase, and IP. Add views with `kubect-resource-views`:
+
+```elisp
+(setq kubect-resource-views
+      '(("placement" :resource "pods"
+         :columns "NODE:.spec.nodeName,PHASE:.status.phase,IP:.status.podIP")
+        ("widgets" :resource "widgets.example.io"
+         :columns "PHASE:.status.phase")))
+```
+
+Kubect adds the name and, when needed, namespace columns. Choose `<default>`
+to return to the normal table.
+
+Use `C-c K` to select a kubeconfig and context for the current session. Use
+`C-u C-c K` to return to the default kubeconfig. Related buffers keep their
+original selection. A remote session requires a kubeconfig on the same host.
+
+The resource graph shows pod references to configuration, storage, service
+accounts, and nodes. For configuration, storage, and service accounts, it
+also finds referencing pods in the current namespace.
 
 The browser retains its own context and namespace, so multiple sessions can
 target different clusters safely.  Use `C-c k N` for a view across namespaces.
@@ -214,6 +244,15 @@ emacs -Q --batch -L . -L tests -l tests/run-tests.el
 CI covers Emacs 28.2, 29.4, 30.2, and 31.1 on Linux.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for style, safety, and test guidance.
+
+## Support
+
+If Kubect is useful to you, you can support its development on
+[Buy Me a Coffee](https://buymeacoffee.com/guitmz).
+
+<a href="https://buymeacoffee.com/guitmz"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee"></a>
+
+<img src=".github/assets/bmc_qr.png" alt="Buy Me a Coffee QR code" width="160">
 
 ## License
 

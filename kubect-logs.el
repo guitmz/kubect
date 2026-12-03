@@ -7,13 +7,21 @@
   (when-let* ((buffer (process-buffer proc)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (let ((inhibit-read-only t)
-              (moving (= (point) (point-max))))
+        (let* ((inhibit-read-only t)
+               (end (point-max))
+               (moving (= (point) end))
+               (following (cl-remove-if-not (lambda (window) (= (window-point window) end))
+                                            (get-buffer-window-list buffer nil t))))
           (save-excursion
-            (goto-char (point-max))
-            (insert (ansi-color-apply output)))
+            (goto-char end)
+            (insert (ansi-color-apply output))
+            (when (> (buffer-size) kubect-stream-max-chars)
+              (goto-char (- (point-max) kubect-stream-max-chars))
+              (delete-region (point-min) (line-beginning-position 2))))
           (when moving
-            (goto-char (point-max))))))))
+            (goto-char (point-max)))
+          (dolist (window following)
+            (set-window-point window (point-max))))))))
 
 (defun kubect--stream-sentinel (proc event)
   "Append process EVENT for PROC."
@@ -21,8 +29,9 @@
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         (let ((inhibit-read-only t))
-          (goto-char (point-max))
-          (insert (format "\n[%s] %s" (process-name proc) (string-trim event))))))))
+          (save-excursion
+            (goto-char (point-max))
+            (insert (format "\n[%s] %s" (process-name proc) (string-trim event)))))))))
 
 (defun kubect--stream-header ()
   "Return a header line for the current stream buffer, when useful."
@@ -96,7 +105,9 @@
     (make-process
      :name (buffer-name)
      :buffer (current-buffer)
-     :command (cons (kubect--ensure-kubectl) args)
+     :file-handler t
+     :noquery t
+     :command (cons (kubect--ensure-kubectl) (kubect--scoped-args args))
      :filter #'kubect--stream-filter
      :sentinel #'kubect--stream-sentinel)))
 
@@ -128,8 +139,8 @@
   "Start a kubectl stream called NAME with ARGS in CONTEXT and NAMESPACE.
 STATE stores optional stream metadata such as log timestamps."
   (let* ((buffer-name (kubect--compilation-buffer-name name context namespace))
-         (buffer (get-buffer-create buffer-name))
-         (command (cons (kubect--ensure-kubectl) args)))
+         (buffer (kubect--get-buffer-create buffer-name))
+         (command (cons (kubect--ensure-kubectl) (kubect--scoped-args args))))
     (with-current-buffer buffer
       (when-let* ((old (get-buffer-process buffer)))
         (set-process-sentinel old #'ignore)
@@ -143,6 +154,8 @@ STATE stores optional stream metadata such as log timestamps."
     (make-process
      :name buffer-name
      :buffer buffer
+     :file-handler t
+     :noquery t
      :command command
      :filter #'kubect--stream-filter
      :sentinel #'kubect--stream-sentinel)
@@ -194,7 +207,7 @@ OPTIONS is a plist accepted by `kubect--bulk-log-snapshot-output'."
          (context (plist-get first :context))
          (namespace (plist-get first :namespace))
          (title (or (plist-get options :title) "bulk log snapshot"))
-         (buffer (get-buffer-create
+         (buffer (kubect--get-buffer-create
                   (kubect--compilation-buffer-name title context namespace))))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
@@ -209,8 +222,10 @@ OPTIONS is a plist accepted by `kubect--bulk-log-snapshot-output'."
                                        pod resource-context resource-namespace t)
                                     (kubect--read-container pod resource-context resource-namespace)))
                        (identifier (format "%s/%s" kind name))
-                       (output (kubect--bulk-log-snapshot-output
-                                pod container resource-context resource-namespace resource-options)))
+                       (output (condition-case err
+                                   (kubect--bulk-log-snapshot-output
+                                    pod container resource-context resource-namespace resource-options)
+                                 (error (error-message-string err)))))
             (insert (format "== %s -> pod/%s%s ==\n\n%s\n\n"
                             identifier
                             pod
