@@ -2,6 +2,145 @@
 
 (require 'test-support)
 
+(ert-deftest kubect-kubeconfig-selection-follows-session-and-history ()
+  (with-temp-buffer
+    (kubect-session-mode)
+    (setq-local kubect-session
+                (kubect-session-create :context "shared" :namespace "team" :resource "pods"
+                                       :buffer (current-buffer) :marked-resources '("pod/api")))
+    (cl-letf (((symbol-function 'kubect-refresh) #'ignore)
+              ((symbol-function 'kubect-cancel-refresh) #'ignore)
+              ((symbol-function 'kubect--list-contexts)
+               (lambda () (should (equal kubect--kubeconfig "/tmp/other-config")) '("shared")))
+              ((symbol-function 'kubect--completing-read) (lambda (&rest _) "shared")))
+      (kubect-session-set-kubeconfig "/tmp/other-config")
+      (should (equal (kubect--kubectl-base-args "shared" "team")
+                     '("--kubeconfig" "/tmp/other-config" "--context" "shared" "--namespace" "team")))
+      (should-not (kubect-session-marked-resources kubect-session))
+      (should (equal (plist-get (kubect--session-persistable-plist kubect-session) :kubeconfig)
+                     "/tmp/other-config"))
+      (kubect-session-back)
+      (should-not kubect--kubeconfig)
+      (kubect-session-forward)
+      (should (equal kubect--kubeconfig "/tmp/other-config")))))
+
+(ert-deftest kubect-kubeconfig-follows-related-buffers-and-host ()
+  (with-temp-buffer
+    (let ((kubect--kubeconfig "/tmp/other-config")
+          (default-directory "/tmp/")
+          displayed args)
+      (cl-letf (((symbol-function 'kubect--display-buffer) (lambda (buffer) (setq displayed buffer)))
+                ((symbol-function 'kubect--kubectl-output)
+                 (lambda (&rest received)
+                   (setq args (kubect--scoped-args received)) "kind: Pod")))
+        (unwind-protect
+            (progn
+              (kubect--view-known-resource "pod" "api" "shared" "team")
+              (should (equal (buffer-local-value 'kubect--kubeconfig displayed) "/tmp/other-config"))
+              (should (equal (seq-take args 2) '("--kubeconfig" "/tmp/other-config")))
+              (with-current-buffer displayed
+                (kubect-view-refresh)
+                (should (equal (seq-take args 2) '("--kubeconfig" "/tmp/other-config")))))
+          (when (buffer-live-p displayed) (kill-buffer displayed))))))
+  (let ((default-directory "/ssh:remote:/work/")
+        (kubect--kubeconfig "/ssh:remote:/home/user/config"))
+    (should (equal (kubect--config-args) '("--kubeconfig" "/home/user/config")))
+    (let ((kubect--kubeconfig "/tmp/local-config"))
+      (should-error (kubect--config-args) :type 'user-error))))
+
+(ert-deftest kubect-kubeconfig-scopes-streams-and-confirmations ()
+  (with-temp-buffer
+    (let ((kubect--kubeconfig "/tmp/other-config")
+          (default-directory "/tmp/")
+          command displayed prompt)
+      (cl-letf (((symbol-function 'kubect--ensure-kubectl) (lambda () "kubectl"))
+                ((symbol-function 'kubect--display-buffer) (lambda (buffer) (setq displayed buffer)))
+                ((symbol-function 'make-process)
+                 (lambda (&rest options) (setq command (plist-get options :command))))
+                ((symbol-function 'yes-or-no-p) (lambda (text) (setq prompt text) t)))
+        (unwind-protect
+            (progn
+              (kubect--start-stream "logs api" '("logs" "api") "shared" "team")
+              (should (equal (seq-take command 3) '("kubectl" "--kubeconfig" "/tmp/other-config")))
+              (should (equal (buffer-local-value 'kubect--kubeconfig displayed) "/tmp/other-config"))
+              (kubect--confirm-write "Apply" "shared" "team")
+              (should (string-match-p (regexp-quote "/tmp/other-config") prompt)))
+          (when (buffer-live-p displayed) (kill-buffer displayed)))))))
+
+(ert-deftest kubect-session-navigation-restores-scope-and-filters ()
+  (with-temp-buffer
+    (kubect-session-mode)
+    (setq-local kubect-session
+                (kubect-session-create :context "one" :namespace "a"
+                                       :resource "pods" :filter "api"))
+    (cl-letf (((symbol-function 'kubect-refresh) #'ignore)
+              ((symbol-function 'kubect-cancel-refresh) #'ignore))
+      (kubect--session-change-scope "two" "b" "deployments" "scope" "two")
+      (kubect-session-set-filter "web")
+      (kubect-session-back)
+      (should (equal (kubect-session-filter kubect-session) "api"))
+      (kubect-session-back)
+      (should (equal (kubect-session-context kubect-session) "one"))
+      (kubect-session-forward)
+      (should (equal (kubect-session-resource kubect-session) "deployments"))
+      (kubect-session-forward)
+      (should (equal (kubect-session-filter kubect-session) "web"))
+      (kubect-session-back)
+      (kubect-session-set-filter "other")
+      (should-error (kubect-session-forward) :type 'user-error))))
+
+(ert-deftest kubect-session-selectors-filter-and-navigate ()
+  (with-temp-buffer
+    (kubect-session-mode)
+    (setq-local kubect-session
+                (kubect-session-create :context "dev" :namespace "team" :resource "pods"))
+    (cl-letf (((symbol-function 'kubect-refresh) #'ignore)
+              ((symbol-function 'kubect-cancel-refresh) #'ignore))
+      (kubect-session-set-label-selector "app=api")
+      (kubect-session-set-field-selector "status.phase=Running")
+      (should (equal (kubect--session-selector-args kubect-session)
+                     '("--selector" "app=api" "--field-selector" "status.phase=Running")))
+      (should (string-match-p "labels=app=api" (kubect--session-filter-description kubect-session)))
+      (should (equal (plist-get (kubect--session-persistable-plist kubect-session) :label-selector)
+                     "app=api"))
+      (kubect-session-back)
+      (should-not (kubect-session-field-selector kubect-session))
+      (kubect-session-forward)
+      (should (equal (kubect-session-field-selector kubect-session) "status.phase=Running"))
+      (kubect-session-set-label-selector "")
+      (should-not (kubect-session-label-selector kubect-session)))))
+
+(ert-deftest kubect-resource-view-preserves-targets-and-history ()
+  (with-temp-buffer
+    (kubect-session-mode)
+    (setq-local kubect-session
+                (kubect-session-create :context "dev" :namespace kubect-all-namespaces-token
+                                       :resource "pods" :label-selector "app=api"))
+    (cl-letf (((symbol-function 'kubect-refresh) #'ignore)
+              ((symbol-function 'kubect-cancel-refresh) #'ignore))
+      (kubect-session-set-view "placement")
+      (cl-letf (((symbol-function 'kubect--kubectl-output)
+                 (lambda (&rest args)
+                   (should (member "app=api" args))
+                   (should (member (concat "custom-columns=NAMESPACE:.metadata.namespace,"
+                                           "NAME:.metadata.name,NODE:.spec.nodeName,"
+                                           "PHASE:.status.phase,IP:.status.podIP") args))
+                   "NAMESPACE  NAME  NODE  PHASE  IP\nteam  api  node1  Running  10.0.0.1")))
+        (let ((inhibit-read-only t)) (insert (kubect--table-output kubect-session)))
+        (goto-char (point-min))
+        (forward-line 1)
+        (should (equal (kubect--resource-name-at-point) "api"))
+        (should (equal (kubect--namespace-at-point) "team")))
+      (should (equal (plist-get (kubect--session-persistable-plist kubect-session) :view) "placement"))
+      (kubect-session-back)
+      (should-not (kubect-session-view kubect-session))
+      (kubect-session-forward)
+      (should (equal (kubect-session-view kubect-session) "placement"))
+      (kubect--session-change-scope "dev" "team" "services" "resource" "services")
+      (should-not (kubect-session-view kubect-session))
+      (kubect-session-back)
+      (should (equal (kubect-session-view kubect-session) "placement")))))
+
 (ert-deftest kubect-session-line-face-highlights-unhealthy-states ()
   (should (eq (kubect--session-line-face "api 0/1 CrashLoopBackOff 7 1m")
               'kubect-critical-face))
@@ -518,9 +657,9 @@
       (cl-letf (((symbol-function 'kubect--kubectl-output)
                  (lambda (&rest args)
                    (pcase args
-                     (`("--context" "ctx" "--namespace" "ns" "rollout" "status" "deployment/api")
+                     (`("--context" "ctx" "--namespace" "ns" "rollout" "status" "--watch=false" "deployment/api")
                       "deployment status ok")
-                     (`("--context" "ctx" "--namespace" "ns" "rollout" "status" "statefulset/db")
+                     (`("--context" "ctx" "--namespace" "ns" "rollout" "status" "--watch=false" "statefulset/db")
                       "statefulset status ok")
                      (_ (error "Unexpected args: %S" args)))))
                 ((symbol-function 'kubect--display-buffer)

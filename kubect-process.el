@@ -18,18 +18,19 @@ potentially sensitive `describe' output."
     (while (and remaining (not verb))
       (let ((arg (pop remaining)))
         (cond
-         ((member arg '("--context" "--namespace" "-n"))
+         ((member arg '("--context" "--namespace" "--kubeconfig" "-n"))
           (pop remaining))
          ((string-prefix-p "-" arg))
          (t (setq verb arg)))))
     (and (not noninteractive)
          (member "--context" args)
+         (not (cl-some (lambda (arg) (string-prefix-p "secret" arg)) args))
          (member verb '("get" "top"))
          (not (member "--watch" args)))))
 
 (defun kubect--connection-error-p (text)
   "Return non-nil when TEXT looks like connectivity or credential failure."
-  (string-match-p "timed out\|Unable to connect\|connection refused\|Unauthorized\|credential\|authentication" text))
+  (string-match-p "timed out\\|Unable to connect\\|connection refused\\|Unauthorized\\|credential\\|authentication" text))
 
 (defun kubect--connection-hint (text)
   "Return actionable connection guidance for failed command TEXT."
@@ -53,6 +54,7 @@ the remote process resolves it using the remote host's PATH."
   (let ((context (or context (kubect-current-context)))
         (namespace (or namespace (kubect-current-namespace))))
     (append
+     (kubect--config-args)
      (list "--context" context)
      (cond
       ((equal namespace kubect-all-namespaces-token)
@@ -60,12 +62,20 @@ the remote process resolves it using the remote host's PATH."
       ((not (string-empty-p namespace))
        (list "--namespace" namespace))))))
 
+(defun kubect--scoped-args (args)
+  "Add the current kubeconfig to ARGS when needed."
+  (if (or (member "--kubeconfig" args)
+          (cl-some (lambda (arg) (string-prefix-p "--kubeconfig=" arg)) args))
+      args
+    (append (kubect--config-args) args)))
+
 (defun kubect--kubectl-output (&rest args)
   "Run kubectl with ARGS and return trimmed stdout.
 Unlike `process-file', this keeps Emacs responsive while kubectl waits for a
 cluster.  `C-g' aborts it immediately and `kubect-command-timeout' bounds it."
-  (let* ((program (kubect--ensure-kubectl))
-         (cache-key (cons program args))
+  (let* ((args (kubect--scoped-args args))
+         (program (kubect--ensure-kubectl))
+         (cache-key (list (file-remote-p default-directory) program args))
          (cached (and (kubect--cacheable-read-p args) (gethash cache-key kubect--read-cache)))
          (stdout (generate-new-buffer " *kubect stdout*"))
         (stderr (generate-new-buffer " *kubect stderr*"))
@@ -81,6 +91,7 @@ cluster.  `C-g' aborts it immediately and `kubect-command-timeout' bounds it."
               (setq process
                     (make-process :name "kubect-command"
                                   :buffer stdout :stderr stderr :noquery t
+                                  :file-handler t
                                   :connection-type 'pipe
                                   :sentinel #'ignore
                                   :command (cons program args)))
@@ -117,8 +128,12 @@ cluster.  `C-g' aborts it immediately and `kubect-command-timeout' bounds it."
                          (mapconcat #'identity args " ")
                          (if (string-empty-p stderr-text) "" (format "\nstderr:\n%s" stderr-text))
                          (if (string-empty-p stdout-text) "" (format "\nstdout:\n%s" stdout-text))
-                         (kubect--connection-hint (concat stderr-text " " stdout-text))))
+                         (or (kubect--connection-hint (concat stderr-text " " stdout-text)) "")))
                  (t (when (kubect--cacheable-read-p args)
+                      (maphash (lambda (key value)
+                                 (when (>= (- (float-time) (car value)) kubect-read-cache-ttl)
+                                   (remhash key kubect--read-cache)))
+                               kubect--read-cache)
                       (puthash cache-key (cons (float-time) stdout-text) kubect--read-cache))
                     stdout-text))))
           (quit
@@ -134,7 +149,7 @@ cluster.  `C-g' aborts it immediately and `kubect-command-timeout' bounds it."
 (defun kubect--shell-command (args)
   "Return a shell-safe kubectl command string from ARGS."
   (mapconcat #'shell-quote-argument
-             (cons (kubect--ensure-kubectl) args)
+             (cons (kubect--ensure-kubectl) (kubect--scoped-args args))
              " "))
 
 (defun kubect--kubectl-json (&rest args)

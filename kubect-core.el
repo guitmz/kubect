@@ -99,6 +99,11 @@ trusted policy layer provides an equivalent safeguard."
   :type 'integer
   :group 'kubect)
 
+(defcustom kubect-stream-max-chars 4000000
+  "Characters a stream buffer keeps before dropping its oldest lines."
+  :type 'integer
+  :group 'kubect)
+
 (defcustom kubect-command-timeout 8
   "Maximum seconds a foreground Kubect command may run.
 Commands remain interruptible with `C-g'; this bound prevents an unreachable
@@ -227,6 +232,14 @@ Each rule is (NAME :type TYPE :severity SEVERITY :minimum NUMBER).  TYPE is
   "Named custom-resource views.
 Each entry is (NAME :resource RESOURCE :columns COLUMNS), where COLUMNS is a
 kubectl custom-columns string."
+  :type '(repeat (cons string plist))
+  :group 'kubect)
+
+(defcustom kubect-resource-views
+  '(("placement" :resource "pods" :columns "NODE:.spec.nodeName,PHASE:.status.phase,IP:.status.podIP"))
+  "Named browser views with a resource and custom columns.
+Each entry is (NAME :resource RESOURCE :columns COLUMNS).  Kubect adds name
+and namespace columns as needed."
   :type '(repeat (cons string plist))
   :group 'kubect)
 
@@ -467,6 +480,8 @@ Use `same-window' to reuse the current window or `pop-up' to let Emacs split."
     (define-key map (kbd "n") #'kubect-session-set-namespace)
     (define-key map (kbd "R") #'kubect-session-set-resource)
     (define-key map (kbd "H") #'kubect-session-history)
+    (define-key map (kbd "C-c <left>") #'kubect-session-back)
+    (define-key map (kbd "C-c <right>") #'kubect-session-forward)
     (define-key map (kbd ".") #'kubect-home)
     (define-key map (kbd "W") #'kubect-session-toggle-wide)
     (define-key map (kbd ",") #'kubect-session-apply-sort-preset)
@@ -476,6 +491,10 @@ Use `same-window' to reuse the current window or `pop-up' to let Emacs split."
     (define-key map (kbd "f") #'kubect-session-set-filter)
     (define-key map (kbd "/") #'kubect-session-set-filter)
     (define-key map (kbd "C-c f") #'kubect-session-set-column-filter)
+    (define-key map (kbd "C-c l") #'kubect-session-set-label-selector)
+    (define-key map (kbd "C-c d") #'kubect-session-set-field-selector)
+    (define-key map (kbd "C-c v") #'kubect-session-set-view)
+    (define-key map (kbd "C-c K") #'kubect-session-set-kubeconfig)
     (define-key map (kbd "S") #'kubect-session-apply-filter-preset)
     (define-key map (kbd "o") #'kubect-occur)
     (define-key map (kbd "w") #'kubect-toggle-watch)
@@ -502,6 +521,32 @@ Use `same-window' to reuse the current window or `pop-up' to let Emacs split."
   "Keymap for Kubernetes session buffers.")
 
 (defvar-local kubect-session nil)
+(defvar-local kubect--kubeconfig nil)
+(put 'kubect--kubeconfig 'permanent-local t)
+
+(defun kubect--config-args ()
+  "Return arguments for the current kubeconfig."
+  (when kubect--kubeconfig
+    (unless (equal (file-remote-p kubect--kubeconfig) (file-remote-p default-directory))
+      (user-error "Kubeconfig and kubectl must be on the same host"))
+    (list "--kubeconfig" (file-local-name kubect--kubeconfig))))
+
+(defun kubect--buffer-name (name)
+  "Qualify buffer NAME with the current kubeconfig."
+  (if kubect--kubeconfig
+      (format "%s [%s:%s]" name (file-name-nondirectory kubect--kubeconfig)
+              (substring (secure-hash 'sha256 kubect--kubeconfig) 0 8))
+    name))
+
+(defun kubect--get-buffer-create (name)
+  "Create buffer NAME with the current kubeconfig and host."
+  (let ((config kubect--kubeconfig)
+        (directory default-directory)
+        (buffer (get-buffer-create (kubect--buffer-name name))))
+    (with-current-buffer buffer
+      (setq-local kubect--kubeconfig config)
+      (setq-local default-directory directory))
+    buffer))
 (defvar-local kubect--watch-timer nil)
  (defvar-local kubect-stream-state nil)
 
@@ -689,11 +734,6 @@ The file should contain a single plist form, for example:
   (kubect--merge-named-presets
    (kubect--project-default :investigation-profiles)
    kubect-investigation-profiles))
-
-(defun kubect--project-defaults-file ()
-  "Return the current project's `.k8s-locals.el` path."
-  (when-let* ((root (kubect--project-root)))
-    (expand-file-name ".k8s-locals.el" root)))
 
 (defun kubect--resource-default-sort-preset (resource)
   "Return the default sort preset for RESOURCE, if any."
@@ -905,8 +945,9 @@ for a context matching `kubect-prod-context-regexp'."
             (and (stringp context)
                  (string-match-p kubect-prod-context-regexp context)))
         (yes-or-no-p
-         (format "%s against %s/%s%s? "
+         (format "%s against %s/%s%s%s? "
                  action context namespace
+                 (if kubect--kubeconfig (format " [config %s]" kubect--kubeconfig) "")
                  (if (and (stringp context)
                           (string-match-p kubect-prod-context-regexp context))
                      " [production context]"
@@ -1035,7 +1076,8 @@ prompt instead of presenting a misleading empty completion list."
                    end))))
           (goto-char (line-beginning-position 2))
           (when (re-search-forward
-                 (format "^[[:space:]]+%s:[[:space:]]*\\([^#\n]+\\)$"
+                 (format "^%s%s:[[:space:]]*\\([^#\n]+\\)$"
+                         (if (looking-at "[ \t]+") (match-string 0) "[[:space:]]+")
                          (regexp-quote key))
                  meta-end t)
             (string-trim (match-string 1) "\"" "\"")))))))
@@ -1077,9 +1119,9 @@ prompt instead of presenting a misleading empty completion list."
     (list :kind (or (cdr (assoc kind kubect--resource-kind-map))
                     (downcase kind))
           :name name
+          :context (kubect-current-context)
           :namespace (or (kubect--yaml-metadata-value "namespace")
-                         (kubect-current-namespace))
-          :context (kubect-current-context))))
+                         (kubect-current-namespace)))))
 
 (defun kubect--singular-kind (kind)
   "Return singular explain-friendly KIND."
@@ -1150,9 +1192,11 @@ of depending on whichever buffer happens to be current."
                kubect--view-target))
     (let ((inhibit-read-only t))
       (erase-buffer)
-      (insert (kubect--kubectl-output
-               "--context" context "--namespace" namespace
-               "get" kind name "-o" "yaml"))
+      (insert (apply #'kubect--kubectl-output
+                     (append (kubect--kubectl-base-args context namespace)
+                             (list "get" kind name "-o" "yaml"))))
+      ;; Mode hooks are delayed, so font lock is off and must be run here.
+      (font-lock-ensure)
       (goto-char (point-min)))
     (setq-local header-line-format
                 (format "Kubect manifest | %s | g refresh"
@@ -1162,10 +1206,16 @@ of depending on whichever buffer happens to be current."
   "Activate a lightweight major mode for manifest viewing.
 This uses YAML syntax when available but delays normal mode hooks so
 inspection buffers stay lightweight."
-  (delay-mode-hooks
-    (if (fboundp 'yaml-mode)
-        (yaml-mode)
-      (text-mode))))
+  (delay-mode-hooks (kubect--yaml-mode)))
+
+(defun kubect--yaml-mode ()
+  "Enable the best available YAML major mode, or `text-mode'."
+  (cond ((fboundp 'yaml-mode) (yaml-mode))
+        ((and (fboundp 'yaml-ts-mode)
+              (fboundp 'treesit-ready-p)
+              (treesit-ready-p 'yaml t))
+         (yaml-ts-mode))
+        (t (text-mode))))
 
 (defun kubect-view-mode ()
   "Enable a read only manifest viewing mode."
@@ -1174,9 +1224,7 @@ inspection buffers stay lightweight."
   (use-local-map
    (make-composed-keymap kubect-view-mode-map (current-local-map)))
   (read-only-mode 1)
-  (setq-local truncate-lines nil)
-  (when (fboundp 'font-lock-ensure)
-    (font-lock-ensure)))
+  (setq-local truncate-lines nil))
 
 (define-derived-mode kubect-file-browser-mode special-mode "Kubect-Files"
   "Mode for browsing files inside a pod."
@@ -1231,7 +1279,7 @@ inspection buffers stay lightweight."
 
 (defun kubect--show-output-buffer (title body context namespace &optional arg header state)
   "Show a read only kubect output buffer with TITLE and BODY."
-  (let ((buffer (get-buffer-create
+  (let ((buffer (kubect--get-buffer-create
                  (kubect--compilation-buffer-name title context namespace))))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
@@ -1250,8 +1298,9 @@ inspection buffers stay lightweight."
      (:constructor kubect-session-create))
   name context namespace resource filter filter-mode filter-label buffer project-root wide
   sort-label sort-column sort-parser sort-descending sort-source
-  recent-pods recent-containers command-history event-objects marked-resources
-  field-selector scope-label column-filter-column column-filter-pattern)
+  recent-pods recent-containers command-history marked-resources
+  field-selector label-selector scope-label column-filter-column column-filter-pattern view
+  back-states forward-states)
 
 (defun kubect--filter-preset-names ()
   "Return the available kubect filter preset names."
@@ -1287,21 +1336,15 @@ inspection buffers stay lightweight."
       (kubect--clear-session-sort session))))
 
 (defun kubect--age-string-seconds (value)
-  "Convert kubectl AGE VALUE into seconds."
-  (if (string-match "\\`\\([0-9]+\\)\\(s\\|m\\|h\\|d\\|w\\|mo\\|y\\)\\'" value)
-      (let* ((count (string-to-number (match-string 1 value)))
-             (unit (match-string 2 value)))
-        (* count
-           (pcase unit
-             ("s" 1)
-             ("m" 60)
-             ("h" 3600)
-             ("d" 86400)
-             ("w" (* 7 86400))
-             ("mo" (* 30 86400))
-             ("y" (* 365 86400))
-             (_ 1))))
-    most-positive-fixnum))
+  "Convert kubectl AGE VALUE such as 2d3h into seconds."
+  (let ((total 0) (start 0))
+    (while (string-match "\\([0-9]+\\)\\(mo\\|[smhdwy]\\)" value start)
+      (setq start (match-end 0)
+            total (+ total (* (string-to-number (match-string 1 value))
+                              (pcase (match-string 2 value)
+                                ("s" 1) ("m" 60) ("h" 3600) ("d" 86400)
+                                ("w" 604800) ("mo" 2592000) ("y" 31536000))))))
+    (if (zerop start) most-positive-fixnum total)))
 
 (defun kubect--status-sort-rank (value)
   "Return a numeric severity rank for kubectl STATUS VALUE."
@@ -1337,13 +1380,17 @@ inspection buffers stay lightweight."
     (string< (format "%s" left)
              (format "%s" right))))
 
-(defun kubect--split-table-columns (line)
-  "Split kubectl table LINE into whitespace-separated columns."
-  (split-string (string-trim line) "[[:space:]][[:space:]]*"))
-
 (defun kubect--table-sort-index (header column)
-  "Return zero-based COLUMN index from HEADER."
-  (cl-position column (kubect--split-table-columns header) :test #'string=))
+  "Return the character offset of COLUMN in table HEADER."
+  (let ((case-fold-search nil))
+    (when (string-match (format "\\(?:\\`\\| \\)\\(%s\\)\\(?: \\|\\'\\)" (regexp-quote column))
+                        header)
+      (match-beginning 1))))
+
+(defun kubect--table-cell (line offset)
+  "Return the cell of table LINE starting at OFFSET.
+kubectl aligns columns, and cells such as RESTARTS may contain spaces."
+  (or (car (split-string (substring line (min offset (length line))))) ""))
 
 (defun kubect--sort-table-output (session output)
   "Sort OUTPUT according to SESSION sort settings."
@@ -1358,14 +1405,10 @@ inspection buffers stay lightweight."
                (sort
                 (copy-sequence rows)
                 (lambda (left right)
-                  (let* ((left-cols (kubect--split-table-columns left))
-                         (right-cols (kubect--split-table-columns right))
-                         (left-value (kubect--parse-sort-value
-                                      (or (nth index left-cols) "")
-                                      parser))
+                  (let* ((left-value (kubect--parse-sort-value
+                                      (kubect--table-cell left index) parser))
                          (right-value (kubect--parse-sort-value
-                                       (or (nth index right-cols) "")
-                                       parser)))
+                                       (kubect--table-cell right index) parser)))
                     (if (kubect-session-sort-descending session)
                         (if (equal left-value right-value)
                             (string< left right)
@@ -1376,7 +1419,7 @@ inspection buffers stay lightweight."
           (string-join (cons header sorted) "\n"))
       output)))
 
-(defun kubect-open (context namespace &optional resource filter display-action field-selector scope-label)
+(defun kubect-open (context namespace &optional resource filter display-action field-selector scope-label label-selector view)
   "Open a Kubernetes session for CONTEXT, NAMESPACE, RESOURCE, and FILTER."
   (interactive
    (let* ((context (kubect--completing-read "Context: " (kubect--list-contexts)))
@@ -1394,11 +1437,13 @@ inspection buffers stay lightweight."
                    :filter filter
                    :filter-mode (and filter 'substring)
                    :field-selector field-selector
+                   :label-selector label-selector
+                   :view view
                    :scope-label scope-label
                    :project-root (kubect--project-root)
                    :wide (and (kubect-current-wide-p) t)))
          (buffer-name (kubect--session-buffer-name session))
-         (buffer (get-buffer-create buffer-name)))
+         (buffer (kubect--get-buffer-create buffer-name)))
     (kubect--maybe-apply-default-sort session)
     (setf (kubect-session-buffer session) buffer)
     (with-current-buffer buffer
@@ -1684,20 +1729,11 @@ For events, this resolves to the involved object."
 
 (defun kubect--event-object-at-point ()
   "Return a best-effort involved object identifier from an events row."
-  (or (when-let* ((session (kubect--current-session))
-                  ((string= (kubect-session-resource session) "events"))
-                  (index (- (line-number-at-pos) 2))
-                  ((>= index 0))
-                  (objects (kubect-session-event-objects session)))
-        (nth index objects))
-      (let* ((line (string-trim-right
-                    (buffer-substring-no-properties
-                     (line-beginning-position)
-                     (line-end-position))))
-             (tokens (split-string line "[[:space:]]+" t)))
-        (cl-find-if (lambda (token)
-                      (string-match-p "^[[:alnum:].-]+/[[:alnum:]._:-]+$" token))
-                    tokens))))
+  (cl-find-if (lambda (token)
+                (string-match-p "^[[:alnum:].-]+/[[:alnum:]._:-]+$" token))
+              (split-string (buffer-substring-no-properties
+                             (line-beginning-position) (line-end-position))
+                            "[[:space:]]+" t)))
 
 (defun kubect--pod-names-for-selector (selector context namespace)
   "Return pod names matching label SELECTOR."
@@ -1796,22 +1832,6 @@ For events, this resolves to the involved object."
                 (pod (kubect--choose-pod-from-items pods)))
       pod))))
 
-(defun kubect--jobs-for-cronjob (name context namespace)
-  "Return job names owned by cronjob NAME."
-  (let* ((data (apply #'kubect--kubectl-json
-                      (append (kubect--kubectl-base-args context namespace)
-                              (list "get" "jobs" "-l" (format "cronjob-name=%s" name) "-o" "json"))))
-         (items (alist-get 'items data))
-         (sorted
-          (sort (copy-sequence items)
-                (lambda (left right)
-                  (string>
-                   (or (alist-get 'creationTimestamp (alist-get 'metadata left)) "")
-                   (or (alist-get 'creationTimestamp (alist-get 'metadata right)) ""))))))
-    (mapcar (lambda (entry)
-              (alist-get 'name (alist-get 'metadata entry)))
-            sorted)))
-
 (defun kubect-jump-to-related-resource (&optional arg)
   "Jump to the most useful related resource for the current row."
   (interactive "P")
@@ -1877,10 +1897,9 @@ For events, this resolves to the involved object."
           :context context
           :namespace namespace
           :body (concat
-                 (kubect--kubectl-output
-                  "--context" context
-                  "--namespace" namespace
-                  "describe" kind name)
+                 (apply #'kubect--kubectl-output
+                        (append (kubect--kubectl-base-args context namespace)
+                                (list "describe" kind name)))
                  "\n")
           :refresh-fn (lambda (_state)
                         (kubect--describe-state kind name context namespace)))))
@@ -2064,8 +2083,14 @@ When INCLUDE-OBJECT is non-nil, include the involved object label."
         (push (format "configmap/%s" name) refs))
       (when-let* ((name (alist-get 'secretName (alist-get 'secret volume))))
         (push (format "secret/%s" name) refs)))
+    (dolist (volume (alist-get 'volumes pod-spec))
+      (dolist (source (alist-get 'sources (alist-get 'projected volume)))
+        (dolist (kind '(configMap secret))
+          (when-let* ((name (alist-get 'name (alist-get kind source))))
+            (push (format "%s/%s" (downcase (symbol-name kind)) name) refs)))))
     (dolist (container (append (alist-get 'containers pod-spec)
-                               (alist-get 'initContainers pod-spec)))
+                               (alist-get 'initContainers pod-spec)
+                               (alist-get 'ephemeralContainers pod-spec)))
       (dolist (env-from (alist-get 'envFrom container))
         (when-let* ((name (alist-get 'name (alist-get 'configMapRef env-from))))
           (push (format "configmap/%s" name) refs))
@@ -2079,6 +2104,21 @@ When INCLUDE-OBJECT is non-nil, include the involved object label."
                     (name (alist-get 'name ref)))
           (push (format "configmap/%s" name) refs))))
     (delete-dups (nreverse refs))))
+
+(defun kubect--pod-references (spec)
+  "Return resources explicitly referenced by pod SPEC."
+  (let ((refs (kubect--pod-config-refs spec)))
+    (dolist (volume (alist-get 'volumes spec))
+      (when-let* ((name (alist-get 'claimName (alist-get 'persistentVolumeClaim volume))))
+        (push (format "persistentvolumeclaim/%s" name) refs)))
+    (dolist (secret (alist-get 'imagePullSecrets spec))
+      (when-let* ((name (alist-get 'name secret)))
+        (push (format "secret/%s" name) refs)))
+    (when-let* ((name (alist-get 'serviceAccountName spec)))
+      (push (format "serviceaccount/%s" name) refs))
+    (when-let* ((name (alist-get 'nodeName spec)))
+      (push (format "node/%s" name) refs))
+    (delete-dups refs)))
 
 (defun kubect--services-for-pod (pod-summary context namespace)
   "Return service names in NAMESPACE that select POD-SUMMARY."
@@ -2137,30 +2177,6 @@ When INCLUDE-OBJECT is non-nil, include the involved object label."
   (format "%sMi (%s)"
           (truncate value)
           (kubect--quantity-percent value total)))
-
-(defun kubect--pod-limit-total (pod resource parser)
-  "Return POD limit RESOURCE total with init-container max semantics using PARSER."
-  (let* ((spec (alist-get 'spec pod))
-         (containers (alist-get 'containers spec))
-         (init-containers (alist-get 'initContainers spec))
-         (app-sum
-          (cl-loop for container in containers
-                   sum (funcall parser
-                                (or (alist-get resource (alist-get 'limits (alist-get 'resources container)))
-                                    0.0))))
-         (init-max
-          (cl-loop for container in init-containers
-                   maximize (funcall parser
-                                     (or (alist-get resource (alist-get 'limits (alist-get 'resources container)))
-                                         0.0)) into current
-                   finally return (or current 0.0))))
-    (max app-sum init-max)))
-
-(defun kubect--shell-command-string (args)
-  "Return a shell-safe command string for ARGS."
-  (mapconcat #'shell-quote-argument
-             (cons (kubect--ensure-kubectl) args)
-             " "))
 
 (defun kubect--open-term-exec-buffer (buffer-name _command args display-action)
   "Open kubectl exec using `term' with BUFFER-NAME and ARGS."
@@ -2221,7 +2237,7 @@ When INCLUDE-OBJECT is non-nil, include the involved object label."
 
 (defun kubect--open-exec-buffer (buffer-name args display-action)
   "Open kubectl exec BUFFER-NAME using ARGS and DISPLAY-ACTION."
-  (let ((command (kubect--shell-command-string args)))
+  (let ((command (kubect--shell-command args)))
     (if kubect-exec-open-function
         (funcall kubect-exec-open-function buffer-name command args display-action)
       (pcase kubect-exec-backend
@@ -2241,7 +2257,7 @@ When INCLUDE-OBJECT is non-nil, include the involved object label."
   (let* ((kubect--display-buffer-action-override
           (kubect--display-action-from-prefix arg))
          (buffer-name (kubect--compilation-buffer-name (format "view %s" name) context namespace))
-         (buffer (get-buffer-create buffer-name)))
+         (buffer (kubect--get-buffer-create buffer-name)))
     (with-current-buffer buffer
       (kubect-view-mode)
       (setq-local kubect--view-target
@@ -2391,10 +2407,9 @@ When INCLUDE-OBJECT is non-nil, include the involved object label."
 (defun kubect--deployment-replicasets (deployment context namespace)
   "Return ReplicaSets owned by DEPLOYMENT in CONTEXT and NAMESPACE.
 The result is sorted by numeric rollout revision."
-  (let* ((data (kubect--kubectl-json
-                "--context" context
-                "--namespace" namespace
-                "get" "replicasets" "-o" "json"))
+  (let* ((data (apply #'kubect--kubectl-json
+                      (append (kubect--kubectl-base-args context namespace)
+                              (list "get" "replicasets" "-o" "json"))))
          (items (alist-get 'items data)))
     (sort
      (cl-loop for item in items
@@ -2569,7 +2584,7 @@ The result is sorted by numeric rollout revision."
   (let* ((first (car resources))
          (context (plist-get first :context))
          (namespace (plist-get first :namespace))
-         (buffer (get-buffer-create
+         (buffer (kubect--get-buffer-create
                   (kubect--bulk-review-buffer-name action context namespace))))
     (with-current-buffer buffer
       (kubect-bulk-review-mode)
@@ -2603,7 +2618,7 @@ The result is sorted by numeric rollout revision."
   (let* ((first (car resources))
          (context (plist-get first :context))
          (namespace (plist-get first :namespace))
-         (buffer (get-buffer-create
+         (buffer (kubect--get-buffer-create
                   (kubect--compilation-buffer-name "bulk event summary" context namespace))))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
@@ -2629,17 +2644,16 @@ The result is sorted by numeric rollout revision."
          (context (plist-get first :context))
          (namespace (plist-get first :namespace))
          (buffer-name (kubect--compilation-buffer-name "bulk describe" context namespace))
-         (buffer (get-buffer-create buffer-name)))
+         (buffer (kubect--get-buffer-create buffer-name)))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
         (dolist (resource resources)
           (pcase-let* ((`(:kind ,kind :name ,name :context ,resource-context :namespace ,resource-namespace) resource)
                        (identifier (format "%s/%s" kind name))
-                       (output (kubect--kubectl-output
-                                "--context" resource-context
-                                "--namespace" resource-namespace
-                                "describe" kind name)))
+                       (output (apply #'kubect--kubectl-output
+                                      (append (kubect--kubectl-base-args resource-context resource-namespace)
+                                              (list "describe" kind name)))))
             (insert (format "== %s ==\n\n%s\n\n" identifier output))))
         (goto-char (point-min)))
       (kubect-report-mode))
@@ -2752,23 +2766,30 @@ When INCIDENT is non-nil, prefer the most suspicious container automatically."
     (kubect--record-session-command "describe" (format "%s/%s" kind name))
     (kubect--show-describe-resource kind name context namespace arg)))
 
+(defun kubect--fresh-edit-buffer (name)
+  "Return buffer NAME, refusing to discard its unsaved edits silently."
+  (let ((buffer (get-buffer name)))
+    (when (and buffer (buffer-modified-p buffer)
+               (not (y-or-n-p (format "Discard unsaved edits in %s? " name))))
+      (user-error "Kept unsaved edits in %s" name))
+    (kubect--get-buffer-create name)))
+
 (defun kubect-edit-resource (&optional arg)
   "Open the YAML for the resource at point in an editable buffer."
   (interactive "P")
   (pcase-let* ((`(:kind ,kind :name ,name :context ,context :namespace ,namespace)
                 (kubect--resource-plist-from-session))
-               (buffer (get-buffer-create
-                        (format "*kubect edit %s/%s*" kind name))))
+               (buffer (kubect--fresh-edit-buffer
+                        (kubect--compilation-buffer-name
+                         (format "edit %s/%s" kind name) context namespace))))
     (with-current-buffer buffer
       (erase-buffer)
       (insert
-       (kubect--kubectl-output
-        "--context" context
-        "--namespace" namespace
-        "get" kind name "-o" "yaml"))
-      (if (fboundp 'yaml-mode)
-          (yaml-mode)
-        (text-mode))
+       (apply #'kubect--kubectl-output
+              (append (kubect--kubectl-base-args context namespace)
+                      (list "get" kind name "-o" "yaml"))))
+      (set-buffer-modified-p nil)
+      (kubect--yaml-mode)
       (kubect-ops-mode 1)
       (setq-local kubect--edit-target
                   (list :kind kind :name name :context context :namespace namespace))
@@ -2784,15 +2805,6 @@ When INCIDENT is non-nil, prefer the most suspicious container automatically."
 
 (defun kubect--remote-shell-output (context namespace pod container command)
   "Run shell COMMAND inside POD and return stdout."
-  (apply #'kubect--kubectl-output
-         (append (kubect--kubectl-base-args context namespace)
-                 (list "exec" pod)
-                 (when container
-                   (list "-c" container))
-                 (list "--" "sh" "-lc" command))))
-
-(defun kubect--run-remote-shell-command (context namespace pod container command)
-  "Run shell COMMAND inside POD and ignore stdout."
   (apply #'kubect--kubectl-output
          (append (kubect--kubectl-base-args context namespace)
                  (list "exec" pod)
@@ -2869,8 +2881,8 @@ When INCIDENT is non-nil, prefer the most suspicious container automatically."
 
 (defun kubect--open-remote-file (context namespace pod container path &optional arg)
   "Open remote file PATH from POD."
-  (let ((buffer (get-buffer-create
-                 (format "*kubect file %s:%s*" pod path))))
+  (let ((buffer (kubect--fresh-edit-buffer
+                 (format "*kubect file %s/%s %s:%s*" context namespace pod path))))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
@@ -2879,12 +2891,14 @@ When INCIDENT is non-nil, prefer the most suspicious container automatically."
                                (list "exec" pod)
                                (when container
                                  (list "-c" container))
-                               (list "--" "cat" path)))))
+                               (list "--" "cat" path))))
+        (set-buffer-modified-p nil))
+      ;; Set the mode first, since changing it clears buffer-local state.
+      (set-auto-mode)
       (setq-local kubect--remote-file-target
                   (list :context context :namespace namespace :pod pod
                         :container container :path path
                         :session (kubect--current-history-session)))
-      (set-auto-mode)
       (kubect-ops-mode 1)
       (kubect--prepare-edit-buffer-keymap)
       (local-set-key (kbd "C-c C-c") #'kubect-save-remote-file)
@@ -2947,7 +2961,7 @@ Names ending with `/` create directories."
                             (format "mkdir -p %s" (shell-quote-argument target))
                           (format "touch %s" (shell-quote-argument target)))))
     (when (kubect--confirm-write (format "Create remote path %s" target) context namespace)
-      (kubect--run-remote-shell-command context namespace pod container command)
+      (kubect--remote-shell-output context namespace pod container command)
       (kubect--record-session-command "file-create" target)
       (kubect-file-browser-refresh)
       (message "Created %s" target))))
@@ -2966,7 +2980,7 @@ Names ending with `/` create directories."
                                  (plist-get kubect-file-browser-state :namespace))
       (pcase-let* ((`(:context ,context :namespace ,namespace :pod ,pod :container ,container)
                     kubect-file-browser-state))
-        (kubect--run-remote-shell-command
+        (kubect--remote-shell-output
          context namespace pod container
          (format "rm -rf %s" (shell-quote-argument target)))
         (kubect--record-session-command "file-delete" target)
@@ -2992,7 +3006,7 @@ Names ending with `/` create directories."
                           path)))
       (when (kubect--confirm-write (format "Rename remote path %s to %s" source target)
                                    context namespace)
-        (kubect--run-remote-shell-command
+        (kubect--remote-shell-output
          context namespace pod container
          (format "mv %s %s"
                  (shell-quote-argument source)
@@ -3008,13 +3022,13 @@ Names ending with `/` create directories."
     (user-error "Current buffer is not a kubect remote file"))
   (pcase-let* ((`(:context ,context :namespace ,namespace :pod ,pod :container ,container :path ,path)
                 kubect--remote-file-target)
-               (tmp-file (make-temp-file "kubect-remote-file-")))
+               (tmp-file (make-nearby-temp-file "kubect-remote-file-")))
     (when (kubect--confirm-write (format "Save remote file %s" path) context namespace)
       (write-region nil nil tmp-file nil 'silent)
       (unwind-protect
           (progn
             (apply #'kubect--kubectl-output
-                   (append (list "--context" context "cp" tmp-file
+                   (append (list "--context" context "cp" (file-local-name tmp-file)
                                  (format "%s/%s:%s" namespace pod path))
                            (when container
                              (list "-c" container))))
@@ -3035,7 +3049,7 @@ Names ending with `/` create directories."
          (container (kubect--read-container pod context namespace))
          (path (or (kubect--project-default :file-root)
                    kubect-file-browser-default-path))
-         (buffer (get-buffer-create (kubect--file-browser-buffer-name pod path))))
+         (buffer (kubect--get-buffer-create (kubect--file-browser-buffer-name pod path))))
     (with-current-buffer buffer
       (kubect-file-browser-mode)
       (setq-local kubect-file-browser-state
@@ -3053,19 +3067,21 @@ Names ending with `/` create directories."
   (interactive)
   (unless kubect--edit-target
     (user-error "Current buffer is not a kubect edit buffer"))
-  (pcase-let* ((`(:context ,context :namespace ,namespace :name ,name)
+  (pcase-let* ((`(:kind ,_kind :name ,name :context ,context :namespace ,namespace)
                 kubect--edit-target))
     (when (kubect--confirm-write (format "Apply edited resource %s" name) context namespace)
-      (let ((tmp-file (make-temp-file "kubect-edit-" nil ".yaml")))
+      (let ((tmp-file (make-nearby-temp-file "kubect-edit-" nil ".yaml")))
         (write-region nil nil tmp-file nil 'silent)
-        (unwind-protect
+        (with-current-buffer
             (compilation-start
              (kubect--shell-command
               (append (kubect--kubectl-base-args context namespace)
-                      (list "apply" "-f" tmp-file)))
+                      (list "apply" "-f" (file-local-name tmp-file))))
              'compilation-mode
              (lambda (_) (kubect--compilation-buffer-name (format "apply %s" name) context namespace)))
-          (run-at-time 5 nil (lambda (file) (ignore-errors (delete-file file))) tmp-file))))))
+          (add-hook 'compilation-finish-functions
+                    (lambda (&rest _) (ignore-errors (delete-file tmp-file)))
+                    nil t))))))
 
 (defun kubect--read-pod (&optional context namespace)
   "Prompt for a pod in CONTEXT and NAMESPACE."
@@ -3304,14 +3320,12 @@ Names ending with `/` create directories."
                  (new-name (plist-get new :name))
                  (old-revision (plist-get old :revision))
                  (new-revision (plist-get new :revision))
-                 (old-data (kubect--kubectl-json
-                            "--context" context
-                            "--namespace" namespace
-                            "get" "replicaset" old-name "-o" "json"))
-                 (new-data (kubect--kubectl-json
-                            "--context" context
-                            "--namespace" namespace
-                            "get" "replicaset" new-name "-o" "json"))
+                 (old-data (apply #'kubect--kubectl-json
+                                  (append (kubect--kubectl-base-args context namespace)
+                                          (list "get" "replicaset" old-name "-o" "json"))))
+                 (new-data (apply #'kubect--kubectl-json
+                                  (append (kubect--kubectl-base-args context namespace)
+                                          (list "get" "replicaset" new-name "-o" "json"))))
                  (old-body (kubect--json-pretty-string
                             (alist-get 'template (alist-get 'spec old-data))))
                  (new-body (kubect--json-pretty-string
@@ -3480,6 +3494,10 @@ Names ending with `/` create directories."
       ("M" "Bulk action" kubect-session-bulk-action)
       ("f" "Filter" kubect-session-set-filter)
       ("C-c f" "Column filter" kubect-session-set-column-filter)
+      ("C-c l" "Label selector" kubect-session-set-label-selector)
+      ("C-c d" "Field selector" kubect-session-set-field-selector)
+      ("C-c v" "Resource view" kubect-session-set-view)
+      ("C-c K" "Kubeconfig" kubect-session-set-kubeconfig)
       ("o" "Occur" kubect-occur)
       ("C-c C-k" "Cancel refresh" kubect-cancel-refresh)
       ("C-c C-e" "Refresh error" kubect-show-refresh-error)]])
@@ -3541,7 +3559,7 @@ Names ending with `/` create directories."
 (define-minor-mode kubect-ops-mode
   "Minor mode for Kubernetes operations."
   :lighter (:eval (kubect--mode-line))
-  :keymap kubect-prefix-map)
+  :keymap `((,(kbd "C-c k") . ,kubect-prefix-map)))
 
 (define-globalized-minor-mode kubect-ops-global-mode
   kubect-ops-mode

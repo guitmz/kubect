@@ -38,6 +38,10 @@
 (defun kubect--session-filter-description (session)
   "Return a readable filter description for SESSION."
   (let ((descriptions nil))
+    (when-let* ((selector (kubect-session-label-selector session)))
+      (push (format "labels=%s" selector) descriptions))
+    (when-let* ((selector (kubect-session-field-selector session)))
+      (push (format "fields=%s" selector) descriptions))
     (when-let* ((filter (kubect-session-filter session))
                 ((not (string-empty-p filter))))
       (push (if-let* ((label (kubect-session-filter-label session)))
@@ -119,9 +123,12 @@ SOURCE identifies where the sort came from, such as `manual' or `auto'."
 (defun kubect--session-candidates ()
   "Return display candidates for active sessions."
   (mapcar (lambda (session)
-            (cons (format "%s  [%s]"
+            (cons (format "%s  [%s]%s"
                           (kubect-session-name session)
-                          (or (kubect-session-project-root session) "no project"))
+                          (or (kubect-session-project-root session) "no project")
+                          (if-let* ((config (buffer-local-value 'kubect--kubeconfig
+                                                               (kubect-session-buffer session))))
+                              (format "  config=%s" config) ""))
                   session))
           (cl-remove-if-not
            (lambda (session)
@@ -149,7 +156,6 @@ SOURCE identifies where the sort came from, such as `manual' or `auto'."
     (:recent-pods (kubect-session-recent-pods session))
     (:recent-containers (kubect-session-recent-containers session))
     (:command-history (kubect-session-command-history session))
-    (:event-objects (kubect-session-event-objects session))
     (:marked-resources (kubect-session-marked-resources session))
     (_ nil)))
 
@@ -159,7 +165,6 @@ SOURCE identifies where the sort came from, such as `manual' or `auto'."
     (:recent-pods (setf (kubect-session-recent-pods session) values))
     (:recent-containers (setf (kubect-session-recent-containers session) values))
     (:command-history (setf (kubect-session-command-history session) values))
-    (:event-objects (setf (kubect-session-event-objects session) values))
     (:marked-resources (setf (kubect-session-marked-resources session) values))))
 
 (defun kubect--session-remember (slot value)
@@ -196,84 +201,55 @@ SOURCE identifies where the sort came from, such as `manual' or `auto'."
            (kubect--display-action-from-prefix arg)))
       (kubect--display-buffer (kubect-session-buffer session)))))
 
-(defun kubect--table-output-with-event-objects (session)
-  "Return SESSION output and visible event objects as a plist.
-The plist contains :output and :event-objects."
-  (let* ((context (kubect-session-context session))
-         (namespace (kubect-session-namespace session))
-         (filter (kubect-session-filter session))
-         (output (apply #'kubect--kubectl-output
-                        (append (kubect--kubectl-base-args context namespace)
-                                '("get" "events" "--sort-by=.lastTimestamp"))))
-         (objects (kubect--event-objects-for-session session)))
-    (if (and (string-empty-p (or filter ""))
-             (not (kubect-session-column-filter-column session)))
-        (list :output output :event-objects objects)
-      (let* ((lines (split-string output "\n"))
-             (header (car lines))
-             (rows (cdr lines))
-             (visible-rows nil)
-             (visible-objects nil))
-        (cl-mapc
-         (lambda (row object)
-           (when (kubect--session-row-matches-p session header row)
-             (push row visible-rows)
-             (push object visible-objects)))
-         rows
-         objects)
-        (list :output (string-join (cons header (nreverse visible-rows)) "\n")
-              :event-objects (nreverse visible-objects))))))
+(defun kubect--session-selector-args (session)
+  "Return kubectl selector arguments for SESSION."
+  (append (when-let* ((selector (kubect-session-label-selector session)))
+            (list "--selector" selector))
+          (when-let* ((selector (kubect-session-field-selector session)))
+            (list "--field-selector" selector))))
+
+(defun kubect--session-view-columns (session)
+  "Return custom columns for SESSION, or nil for the default view."
+  (when-let* ((name (kubect-session-view session)))
+    (let* ((spec (alist-get name kubect-resource-views nil nil #'equal))
+           (columns (plist-get spec :columns)))
+      (unless (and (equal (plist-get spec :resource) (kubect-session-resource session))
+                   (stringp columns) (not (string-empty-p columns)))
+        (user-error "Invalid resource view: %s" name))
+      (concat (if (equal (kubect-session-namespace session) kubect-all-namespaces-token)
+                  "NAMESPACE:.metadata.namespace," "")
+              "NAME:.metadata.name," columns))))
 
 (defun kubect--table-output (session)
   "Return raw `kubectl get` table output for SESSION."
   (let* ((context (kubect-session-context session))
          (namespace (kubect-session-namespace session))
          (resource (kubect-session-resource session))
-         (field-selector (kubect-session-field-selector session))
+         (columns (kubect--session-view-columns session))
          (filter (kubect-session-filter session)))
-    (if (string= resource "events")
-        (pcase-let* ((`(:output ,output :event-objects ,event-objects)
-                      (kubect--table-output-with-event-objects session)))
-          (setf (kubect-session-event-objects session) event-objects)
-          output)
-      (let ((output
-             (apply #'kubect--kubectl-output
-                    (append (kubect--kubectl-base-args context namespace)
-                            (list "get" resource)
-                            (when field-selector
-                              (list "--field-selector" field-selector))
-                            (when (kubect-session-wide session)
-                              (list "-o" "wide"))))))
-        (kubect--sort-table-output
-         session
-        (if (and (string-empty-p (or filter ""))
-                 (not (kubect-session-column-filter-column session)))
-             output
-           (let* ((lines (split-string output "\n"))
-                  (header (car lines))
-                  (rows (cdr lines))
-                  (matched
-                   (cl-remove-if-not
-                    (lambda (line)
-                      (kubect--session-row-matches-p session header line))
-                    rows)))
-             (string-join (cons header matched) "\n"))))))))
-
-(defun kubect--event-objects-for-session (session)
-  "Return involved object identifiers for events in SESSION order."
-  (let* ((context (kubect-session-context session))
-         (namespace (kubect-session-namespace session))
-         (data (apply #'kubect--kubectl-json
-                      (append (kubect--kubectl-base-args context namespace)
-                              '("get" "events" "--sort-by=.lastTimestamp" "-o" "json"))))
-         (items (alist-get 'items data)))
-    (mapcar
-     (lambda (item)
-       (let ((obj (alist-get 'involvedObject item)))
-         (format "%s/%s"
-                 (alist-get 'kind obj)
-                 (alist-get 'name obj))))
-     items)))
+    (let ((output
+           (apply #'kubect--kubectl-output
+                  (append (kubect--kubectl-base-args context namespace)
+                          (list "get" resource)
+                          (when (string= resource "events")
+                            (list "--sort-by=.lastTimestamp"))
+                          (kubect--session-selector-args session)
+                          (cond (columns (list "-o" (concat "custom-columns=" columns)))
+                                ((kubect-session-wide session) (list "-o" "wide")))))))
+      (kubect--sort-table-output
+       session
+       (if (and (string-empty-p (or filter ""))
+                (not (kubect-session-column-filter-column session)))
+           output
+         (let* ((lines (split-string output "\n"))
+                (header (car lines))
+                (rows (cdr lines))
+                (matched
+                 (cl-remove-if-not
+                  (lambda (line)
+                    (kubect--session-row-matches-p session header line))
+                  rows)))
+           (string-join (cons header matched) "\n")))))))
 
 (defun kubect-watching-p ()
   "Return non-nil when the current kubect session buffer is auto-refreshing."
@@ -319,17 +295,19 @@ Optional INTERVAL overrides `kubect-watch-interval'."
          (current-name (ignore-errors (kubect--resource-name-at-point)))
          (output (kubect--table-output session)))
     (setq header-line-format
-          (format " kubect%s  %s  ns=%s  resource=%s%s%s%s%s%s"
+          (format " kubect%s  %s  ns=%s  resource=%s%s%s%s%s%s%s%s"
                   (if (kubect-watching-p)
                       (format " [watch %ss]" kubect-watch-interval)
                     "")
                   (kubect-session-context session)
                   (kubect-session-namespace session)
                   (kubect-session-resource session)
+                  (if kubect--kubeconfig (format "  config=%s" kubect--kubeconfig) "")
                   (if-let* ((label (kubect-session-scope-label session)))
                       (format "  %s" label)
                     "")
-                  (if (kubect-session-wide session) " wide" "")
+                  (if (and (kubect-session-wide session) (not (kubect-session-view session))) " wide" "")
+                  (if-let* ((view (kubect-session-view session))) (format "  view=%s" view) "")
                   (if-let* ((sort (kubect--session-sort-description session)))
                       (format "  %s" sort)
                     "")
@@ -519,17 +497,16 @@ Optional INTERVAL overrides `kubect-watch-interval'."
               (context (plist-get first :context))
               (namespace (plist-get first :namespace))
               (buffer-name (kubect--compilation-buffer-name "bulk describe" context namespace))
-              (buffer (get-buffer-create buffer-name)))
+              (buffer (kubect--get-buffer-create buffer-name)))
          (with-current-buffer buffer
            (let ((inhibit-read-only t))
              (erase-buffer)
              (dolist (resource resources)
                (pcase-let* ((`(:kind ,kind :name ,name :context ,resource-context :namespace ,resource-namespace) resource)
                             (identifier (format "%s/%s" kind name))
-                            (output (kubect--kubectl-output
-                                     "--context" resource-context
-                                     "--namespace" resource-namespace
-                                     "describe" kind name)))
+                            (output (apply #'kubect--kubectl-output
+                                           (append (kubect--kubectl-base-args resource-context resource-namespace)
+                                                   (list "describe" kind name)))))
                  (insert (format "== %s ==\n\n%s\n\n" identifier output))))
              (goto-char (point-min)))
            (kubect-report-mode))
@@ -601,17 +578,18 @@ Optional INTERVAL overrides `kubect-watch-interval'."
                 (context (plist-get first :context))
                 (namespace (plist-get first :namespace))
                 (buffer-name (kubect--compilation-buffer-name "bulk rollout status" context namespace))
-                (buffer (get-buffer-create buffer-name)))
+                (buffer (kubect--get-buffer-create buffer-name)))
            (with-current-buffer buffer
              (let ((inhibit-read-only t))
                (erase-buffer)
                (dolist (resource rollout-resources)
                  (pcase-let* ((`(:kind ,kind :name ,name :context ,resource-context :namespace ,resource-namespace) resource)
                               (identifier (format "%s/%s" kind name))
-                              (output (kubect--kubectl-output
-                                       "--context" resource-context
-                                       "--namespace" resource-namespace
-                                       "rollout" "status" (format "%s/%s" kind name))))
+                              (output (condition-case err
+                                          (apply #'kubect--kubectl-output
+                                                 (append (kubect--kubectl-base-args resource-context resource-namespace)
+                                                         (list "rollout" "status" "--watch=false" identifier)))
+                                        (error (error-message-string err)))))
                    (insert (format "== %s ==\n\n%s\n\n" identifier output))))
                (goto-char (point-min)))
              (kubect-report-mode))
@@ -623,7 +601,7 @@ Optional INTERVAL overrides `kubect-watch-interval'."
   "Show recent session commands and selections."
   (interactive)
   (let* ((session (kubect--session-at-point))
-         (buffer (get-buffer-create
+         (buffer (kubect--get-buffer-create
                   (format "*kubect history %s*" (kubect-session-name session)))))
     (with-current-buffer buffer
       (special-mode)
@@ -660,6 +638,12 @@ Optional INTERVAL overrides `kubect-watch-interval'."
         :namespace (kubect-session-namespace session)
         :resource (kubect-session-resource session)
         :field-selector (kubect-session-field-selector session)
+        :label-selector (kubect-session-label-selector session)
+        :kubeconfig (when (buffer-live-p (kubect-session-buffer session))
+                      (buffer-local-value 'kubect--kubeconfig (kubect-session-buffer session)))
+        :directory (when (buffer-live-p (kubect-session-buffer session))
+                     (buffer-local-value 'default-directory (kubect-session-buffer session)))
+        :view (kubect-session-view session)
         :scope-label (kubect-session-scope-label session)
         :filter (kubect-session-filter session)
         :filter-mode (kubect-session-filter-mode session)
@@ -704,14 +688,22 @@ Optional INTERVAL overrides `kubect-watch-interval'."
                             (insert-file-contents kubect-session-persist-file)
                             (read (current-buffer)))))
             (dolist (spec sessions)
-              (let ((default-directory (or (plist-get spec :project-root) default-directory)))
-                (let ((session (kubect-open (plist-get spec :context)
+              (let ((default-directory (or (plist-get spec :directory)
+                                           (plist-get spec :project-root) default-directory)))
+                (let* ((kubect--kubeconfig (plist-get spec :kubeconfig))
+                       (session (kubect-open (plist-get spec :context)
                                             (plist-get spec :namespace)
                                             (plist-get spec :resource)
                                             (plist-get spec :filter)
                                             'silent
                                             (plist-get spec :field-selector)
-                                            (plist-get spec :scope-label))))
+                                            (plist-get spec :scope-label)
+                                            (plist-get spec :label-selector)
+                                            (let* ((view (plist-get spec :view))
+                                                   (definition (alist-get view kubect-resource-views nil nil #'equal)))
+                                              (when (equal (plist-get definition :resource)
+                                                           (plist-get spec :resource))
+                                                view)))))
                   (setf (kubect-session-project-root session) (plist-get spec :project-root)
                         (kubect-session-filter-mode session) (plist-get spec :filter-mode)
                         (kubect-session-filter-label session) (plist-get spec :filter-label)
@@ -739,10 +731,82 @@ Optional INTERVAL overrides `kubect-watch-interval'."
              (not noninteractive))
     (kubect-restore-sessions)))
 
+(defun kubect--session-state (session)
+  "Return the browsing state of SESSION."
+  (list (kubect-session-context session) (kubect-session-namespace session)
+        (kubect-session-resource session) (kubect-session-filter session)
+        (kubect-session-filter-mode session) (kubect-session-filter-label session)
+        (kubect-session-field-selector session) (kubect-session-label-selector session)
+        (kubect-session-scope-label session)
+        (kubect-session-column-filter-column session)
+        (kubect-session-column-filter-pattern session) (kubect-session-wide session)
+        (kubect-session-sort-label session) (kubect-session-sort-column session)
+        (kubect-session-sort-parser session) (kubect-session-sort-descending session)
+        (kubect-session-sort-source session) (kubect-session-view session)
+        kubect--kubeconfig))
+
+(defun kubect--remember-state (session)
+  "Save SESSION before a browsing change."
+  (let ((state (kubect--session-state session)))
+    (unless (equal state (car (kubect-session-back-states session)))
+      (push state (kubect-session-back-states session)))
+    (setf (kubect-session-forward-states session) nil)))
+
+(defun kubect--restore-state (session state)
+  "Restore SESSION browsing STATE."
+  (cl-destructuring-bind
+      (context namespace resource filter mode label field labels scope column pattern wide
+               sort sort-column parser descending source view config) state
+    (setf (kubect-session-filter session) filter
+          (kubect-session-filter-mode session) mode
+          (kubect-session-filter-label session) label
+          (kubect-session-field-selector session) field
+          (kubect-session-label-selector session) labels
+          (kubect-session-scope-label session) scope
+          (kubect-session-column-filter-column session) column
+          (kubect-session-column-filter-pattern session) pattern
+          (kubect-session-wide session) wide
+          (kubect-session-sort-label session) sort
+          (kubect-session-sort-column session) sort-column
+          (kubect-session-sort-parser session) parser
+          (kubect-session-sort-descending session) descending
+          (kubect-session-sort-source session) source
+          (kubect-session-view session) view)))
+
+(defun kubect--move-state (back)
+  "Move BACK or forward through the current session history."
+  (let* ((session (kubect--session-at-point))
+         (current (kubect--session-state session))
+         (states (if back (kubect-session-back-states session)
+                   (kubect-session-forward-states session))))
+    (while (equal current (car states)) (setq states (cdr states)))
+    (unless states (user-error "No %s browsing state" (if back "earlier" "later")))
+    (if back
+        (setf (kubect-session-back-states session) (cdr states)
+              (kubect-session-forward-states session)
+              (cons current (kubect-session-forward-states session)))
+      (setf (kubect-session-forward-states session) (cdr states)
+            (kubect-session-back-states session)
+            (cons current (kubect-session-back-states session))))
+    (let ((state (car states)))
+      (kubect--session-change-scope (nth 0 state) (nth 1 state) (nth 2 state)
+                                    "navigation" (if back "back" "forward") state))))
+
+(defun kubect-session-back ()
+  "Return to the previous browsing state."
+  (interactive)
+  (kubect--move-state t))
+
+(defun kubect-session-forward ()
+  "Return to the next browsing state."
+  (interactive)
+  (kubect--move-state nil))
+
 (defun kubect-session-toggle-wide ()
   "Toggle wide output for the current session."
   (interactive)
   (let ((session (kubect--session-at-point)))
+    (kubect--remember-state session)
     (setf (kubect-session-wide session)
           (not (kubect-session-wide session)))
     (kubect--record-session-command
@@ -761,28 +825,41 @@ Optional INTERVAL overrides `kubect-watch-interval'."
                                   (kubect-session-namespace session)
                                   (kubect-session-resource session) "context" context)))
 
-(defun kubect--session-change-scope (context namespace resource command detail)
+(defun kubect--session-change-scope (context namespace resource command detail &optional state)
   "Set session scope and record COMMAND with DETAIL, then refresh.
 Invalidate marks and pending work before exposing resources in the new scope."
   (let ((session (kubect--session-at-point)))
+    (unless (or state (equal (list context namespace resource)
+                             (list (kubect-session-context session)
+                                   (kubect-session-namespace session)
+                                   (kubect-session-resource session))))
+      (kubect--remember-state session))
     (when (fboundp 'kubect-cancel-refresh) (kubect-cancel-refresh))
+    (when (and state (not (equal (car (last state)) kubect--kubeconfig)))
+      (setq-local kubect--kubeconfig (car (last state)))
+      (setf (kubect-session-marked-resources session) nil
+            (kubect-session-recent-pods session) nil
+            (kubect-session-recent-containers session) nil))
+    (unless (equal resource (kubect-session-resource session))
+      (setf (kubect-session-view session) nil))
     (unless (equal (list context namespace resource)
                    (list (kubect-session-context session)
                          (kubect-session-namespace session)
                          (kubect-session-resource session)))
       (setf (kubect-session-marked-resources session) nil
-            (kubect-session-event-objects session) nil
             (kubect-session-recent-pods session) nil
             (kubect-session-recent-containers session) nil
             (kubect-session-field-selector session) nil
+            (kubect-session-label-selector session) nil
             (kubect-session-scope-label session) nil))
     (setf (kubect-session-context session) context
           (kubect-session-namespace session) namespace
           (kubect-session-resource session) resource
           (kubect-session-name session) (kubect--session-name context namespace resource))
     (kubect--maybe-apply-default-sort session)
+    (when state (kubect--restore-state session state))
     (kubect--record-session-command command detail)
-    (rename-buffer (kubect--session-buffer-name session) t)
+    (rename-buffer (kubect--buffer-name (kubect--session-buffer-name session)) t)
     ;; Failed reads must not leave actionable rows from the previous scope.
     (let ((inhibit-read-only t)) (erase-buffer))
     (setq header-line-format (format "Loading %s/%s %s" context namespace resource))
@@ -828,9 +905,87 @@ Invalidate marks and pending work before exposing resources in the new scope."
    (let ((session (kubect--session-at-point)))
      (list (read-string "Name filter: " nil nil (kubect-session-filter session)))))
   (let ((session (kubect--session-at-point)))
+    (kubect--remember-state session)
     (kubect--apply-session-filter session filter 'substring nil)
     (kubect--record-session-command "filter" (or filter "<cleared>"))
     (kubect-refresh)))
+
+(defun kubect--session-set-selector (kind value)
+  "Set selector KIND to VALUE in the current session."
+  (let* ((session (kubect--session-at-point))
+         (value (string-trim value))
+         (value (unless (string-empty-p value) value))
+         (old (if (eq kind 'label) (kubect-session-label-selector session)
+                (kubect-session-field-selector session))))
+    (unless (equal value old)
+      (kubect--remember-state session)
+      (when (fboundp 'kubect-cancel-refresh) (kubect-cancel-refresh))
+      (if (eq kind 'label)
+          (setf (kubect-session-label-selector session) value)
+        (setf (kubect-session-field-selector session) value
+              (kubect-session-scope-label session) nil))
+      (kubect--record-session-command (format "%s selector" kind) (or value "<cleared>"))
+      (kubect-refresh))))
+
+(defun kubect-session-set-label-selector (selector)
+  "Set the label SELECTOR for the current session.  Empty input clears it."
+  (interactive (list (read-string "Label selector: "
+                                  (kubect-session-label-selector (kubect--session-at-point)))))
+  (kubect--session-set-selector 'label selector))
+
+(defun kubect-session-set-field-selector (selector)
+  "Set the field SELECTOR for the current session.  Empty input clears it."
+  (interactive (list (read-string "Field selector: "
+                                  (kubect-session-field-selector (kubect--session-at-point)))))
+  (kubect--session-set-selector 'field selector))
+
+(defun kubect-session-set-kubeconfig (config)
+  "Select CONFIG for this session.  Nil uses the default kubeconfig."
+  (interactive
+   (list (unless current-prefix-arg
+           (read-file-name "Kubeconfig: " default-directory kubect--kubeconfig t))))
+  (let* ((session (kubect--session-at-point))
+         (config (and config (expand-file-name config)))
+         (contexts (let ((kubect--kubeconfig config))
+                     (kubect--config-args)
+                     (kubect--list-contexts)))
+         (context (kubect--completing-read "Context: " contexts
+                                           (kubect-session-context session)))
+         (state (copy-sequence (kubect--session-state session))))
+    (unless (and (equal config kubect--kubeconfig)
+                 (equal context (kubect-session-context session)))
+      (kubect--remember-state session)
+      (setcar state context)
+      (setcar (nthcdr 6 state) nil)
+      (setcar (nthcdr 7 state) nil)
+      (setcar (nthcdr 8 state) nil)
+      (setcar (last state) config)
+      (kubect--session-change-scope context (kubect-session-namespace session)
+                                    (kubect-session-resource session)
+                                    "kubeconfig" (or config "default") state))))
+
+(defun kubect-session-set-view (name)
+  "Select resource view NAME, or the default view."
+  (interactive
+   (let* ((resource (kubect-session-resource (kubect--session-at-point)))
+          (names (mapcar #'car (seq-filter
+                                (lambda (entry) (equal (plist-get (cdr entry) :resource) resource))
+                                kubect-resource-views))))
+     (list (kubect--completing-read "Resource view: " (cons "<default>" names)))))
+  (let* ((session (kubect--session-at-point))
+         (view (unless (equal name "<default>") name))
+         (spec (and view (alist-get view kubect-resource-views nil nil #'equal))))
+    (when (and view (or (equal (kubect-session-resource session) "events")
+                        (not (equal (plist-get spec :resource) (kubect-session-resource session)))
+                        (not (stringp (plist-get spec :columns)))
+                        (string-empty-p (plist-get spec :columns))))
+      (user-error "Invalid resource view: %s" name))
+    (unless (equal view (kubect-session-view session))
+      (kubect--remember-state session)
+      (when (fboundp 'kubect-cancel-refresh) (kubect-cancel-refresh))
+      (setf (kubect-session-view session) view)
+      (kubect--record-session-command "view" (or view "default"))
+      (kubect-refresh))))
 
 (defun kubect-session-set-column-filter (column pattern)
   "Filter the current session by COLUMN containing PATTERN.
@@ -851,6 +1006,7 @@ existing text filter or named preset and is reapplied after every refresh."
        (list column (read-string (format "%s contains: " column) nil nil
                                  (kubect-session-column-filter-pattern session))))))
   (let ((session (kubect--session-at-point)))
+    (kubect--remember-state session)
     (setf (kubect-session-column-filter-column session) column
           (kubect-session-column-filter-pattern session)
           (unless (string-empty-p (or pattern "")) pattern))
@@ -868,6 +1024,7 @@ existing text filter or named preset and is reapplied after every refresh."
           "Filter preset: "
           (append (kubect--filter-preset-names) '("<clear>")))))
   (let ((session (kubect--session-at-point)))
+    (kubect--remember-state session)
     (if (string= name "<clear>")
         (progn
           (kubect--apply-session-filter session nil)
@@ -891,6 +1048,7 @@ existing text filter or named preset and is reapplied after every refresh."
           "Sort preset: "
           (append (kubect--sort-preset-names) '("<clear>")))))
   (let ((session (kubect--session-at-point)))
+    (kubect--remember-state session)
     (if (string= name "<clear>")
         (progn
           (kubect--clear-session-sort session)

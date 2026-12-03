@@ -101,7 +101,7 @@ avoids falling back to project state while an asynchronous refresh is queued."
         (let ((process
                (make-process
                 :name "kubect-fetch" :buffer out :stderr errors
-                :noquery t :connection-type 'pipe
+                :noquery t :connection-type 'pipe :file-handler t
                 :command (append (list (kubect--ensure-kubectl)
                                        (format "--request-timeout=%ss" kubect-request-timeout))
                                  request)
@@ -160,7 +160,8 @@ only fetch data before rendering; each request runs exactly once per job."
                              (complete (symbol-function 'kubect--completing-read)))
                          (cl-letf (((symbol-function 'kubect--kubectl-output)
                                     (lambda (&rest args)
-                                      (let ((cached (gethash args (plist-get job :cache))))
+                                      (let* ((args (kubect--scoped-args args))
+                                             (cached (gethash args (plist-get job :cache))))
                                         (cond ((eq (car cached) 'error)
                                                (error "%s" (cdr cached)))
                                               (cached (cdr cached))
@@ -240,7 +241,7 @@ only fetch data before rendering; each request runs exactly once per job."
                                               (plist-get scope :resource))))
         (kubect--async-step job)))))
 
-(dolist (command '(kubect-home kubect-xray kubect-timeline
+(dolist (command '(kubect-home kubect-xray kubect-resource-graph kubect-timeline
                    kubect-timeline-for-resource kubect-top-nodes kubect-top-pods
                    kubect-cost-signals kubect-policy-guardrails
                    kubect-network-explorer kubect-rollout-watch

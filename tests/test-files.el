@@ -225,7 +225,7 @@
       (kubect-file-browser-mode)
       (setq-local kubect-file-browser-state
                   '(:context "ctx" :namespace "ns" :pod "api" :container nil :path "/work"))
-      (cl-letf (((symbol-function 'kubect--run-remote-shell-command)
+      (cl-letf (((symbol-function 'kubect--remote-shell-output)
                  (lambda (_context _namespace _pod _container command)
                    (push command commands)))
                 ((symbol-function 'kubect--confirm-write) (lambda (&rest _) t))
@@ -245,7 +245,7 @@
       (let ((inhibit-read-only t))
         (insert "app.log\n")
         (goto-char (point-min)))
-      (cl-letf (((symbol-function 'kubect--run-remote-shell-command)
+      (cl-letf (((symbol-function 'kubect--remote-shell-output)
                  (lambda (_context _namespace _pod _container command)
                    (push command commands)))
                 ((symbol-function 'kubect-file-browser-refresh) (lambda () nil))
